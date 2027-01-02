@@ -98,6 +98,17 @@ describe('error handler rendering the error page', () => {
     expect(renderedRequest().payload).toMatchObject({ url: 'http://localhost/missing?x=1#top', status: 404 })
   })
 
+  it('does not let `error.headers` overwrite JSON `content-type` or clobber `vary`', async () => {
+    const error = Object.assign(createError({ statusCode: 400, message: 'bad' }), {
+      headers: { 'content-type': 'text/html', 'vary': 'accept-language' },
+    })
+    const { res, body } = handle(error, 'application/json', { status: 400, headers: { 'content-type': 'application/json' } }, '/api/bad', true)
+    await body
+    expect(res.getHeader('content-type')).toBe('application/json')
+    expect(String(res.getHeader('vary'))).toContain('accept-language')
+    expect(String(res.getHeader('vary'))).toContain('cookie')
+  })
+
   it('passes the serialised cause along in development', async () => {
     vi.stubGlobal('__TEST_DEV__', true)
     const cause = { message: 'root cause' }

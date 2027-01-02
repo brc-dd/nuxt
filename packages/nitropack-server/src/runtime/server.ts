@@ -45,7 +45,7 @@ import {
 
 import { NUXT_ERROR_SIGNATURE, createError as createNuxtError } from '#app/error'
 import { fromHTTPError, withPortableStatus } from './utils/error'
-import { PORTABLE_EVENT, markCachedSession, toPortableEvent } from './utils/event'
+import { PORTABLE_EVENT, flushCachedSessionError, markCachedSession, toPortableEvent } from './utils/event'
 import { baseURL } from '#internal/nuxt/paths'
 import { NUXT_LEGACY_H3 } from '#internal/nuxt/nitro-config.mjs'
 import { getRouteRules as getNuxtRouteRules } from './utils/route-rules'
@@ -94,11 +94,21 @@ export function defineHandler<Result> (handler: EventHandler<Result>): (event: H
     throw serverDiagnostics.NUXT_E8016({ received: handler === null ? '`null`' : `\`${typeof handler}\`` })
   }
   return (event) => {
-    const result = handler(toPortableEvent(event, { nodeResponse: NUXT_LEGACY_H3 }))
-    if (!event.context?.cache) { return result }
-    // a cached handler has a response of its own, which does not have what middleware set
-    const mark = (value: Awaited<Result>) => { markCachedSession(event); return value }
-    return (typeof (result as { then?: unknown } | undefined)?.then === 'function' ? Promise.resolve(result).then(mark) : mark(result as Awaited<Result>)) as Result
+    if (!event.context?.cache) {
+      return handler(toPortableEvent(event, { nodeResponse: NUXT_LEGACY_H3 }))
+    }
+    try {
+      const result = handler(toPortableEvent(event, { nodeResponse: NUXT_LEGACY_H3 }))
+      // a cached handler has a response of its own, which does not have what middleware set
+      const mark = (value: Awaited<Result>) => { markCachedSession(event); return value }
+      if (typeof (result as { then?: unknown } | undefined)?.then === 'function') {
+        return Promise.resolve(result).then(mark, (error) => { flushCachedSessionError(event); throw error }) as Result
+      }
+      return mark(result as Awaited<Result>) as Result
+    } catch (error) {
+      flushCachedSessionError(event)
+      throw error
+    }
   }
 }
 

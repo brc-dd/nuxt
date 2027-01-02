@@ -20,7 +20,7 @@ import { getServerComponentHTML } from 'nuxt/internal/renderer/islands'
 import { createIslandRenderState, getIslandRenderStateResponse } from 'nuxt/internal/renderer/island-render-state'
 import { islandInProcess } from 'nuxt/internal/renderer-config'
 import { isStyleOfModule } from 'nuxt/internal/renderer/dev-css'
-import { toRequestEvent } from '../utils/event'
+import { flushCachedSessionError, markCachedSession, toRequestEvent } from '../utils/event'
 import { toH3Error } from '../utils/error'
 import { NUXT_LEGACY_H3 } from '#internal/nuxt/nitro-config.mjs'
 import { applyIslandPrerenderHints } from '../utils/prerender'
@@ -79,7 +79,14 @@ const handler: EventHandler = defineEventHandler(async (event) => {
   }
 
   if (!import.meta.prerender) {
-    return toResponse(event, await renderIsland(event))
+    try {
+      const response = toResponse(event, await renderIsland(event))
+      markCachedSession(event)
+      return response
+    } catch (error) {
+      flushCachedSessionError(event)
+      throw error
+    }
   }
 
   try {

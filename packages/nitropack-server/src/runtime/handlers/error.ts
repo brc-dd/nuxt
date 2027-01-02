@@ -8,8 +8,8 @@ import type { SerializedErrorCause } from '#app/types'
 
 import { useNitroApp, useRuntimeConfig } from 'nitropack/runtime'
 import { NUXT_INLINE_ERROR_RENDERING } from 'nuxt/internal/renderer-config'
-import { SSR_ERROR_PARAM, encodeSSRError } from 'nuxt/internal/renderer/error'
-import { SESSIONS, keepDocumentDirectives, removeCookies, usesSession } from 'nuxt/internal/renderer/headers'
+import { SSR_ERROR_PARAM, appendVary as appendHeaderVary, encodeSSRError } from 'nuxt/internal/renderer/error'
+import { SESSIONS, keepDocumentDirectives, removeCookies, stripSessionPrivate } from 'nuxt/internal/renderer/headers'
 import type { SSRErrorInput } from 'nuxt/internal/renderer/error'
 import { getServedBaseURL } from '../utils/base-url'
 import { isJsonRequest } from '../utils/error'
@@ -121,7 +121,7 @@ export default <NitroErrorHandler> async function errorhandler (error, event, { 
   // HTML response (via SSR)
   // the error page sees what the failed request has done to a session, such as clearing it
   const outerSessions = (event.context as { [SESSIONS]?: { entries: Map<string, unknown>, used?: boolean } })[SESSIONS]
-  const errorSessions = outerSessions && { entries: outerSessions.entries, used: outerSessions.used }
+  const errorSessions = outerSessions && { ...outerSessions }
   const errorContext: NuxtRequestContext = {
     '~rendering-error': true,
     ...(errorCause !== undefined && { '~error-cause': errorCause }),
@@ -169,8 +169,7 @@ export default <NitroErrorHandler> async function errorhandler (error, event, { 
     // the error page's `cache-control` applies when neither the response nor its route rule has one
     if (header === 'cache-control') {
       if (sentCacheControl === undefined) {
-        const own = usesSession(event) ? value.replace(/^private(?:, |$)/, '') : value
-        setResponseHeader(event, header, errorCacheControl(own || undefined))
+        setResponseHeader(event, header, errorCacheControl(stripSessionPrivate(event, value)))
       }
       continue
     }
@@ -243,7 +242,10 @@ function setErrorHeaders (event: H3Event, error: { headers?: unknown, unhandled?
   const headers = new Headers(error.headers as HeadersInit)
   removeCookies(new NodeResponseHeaders(event.node.res) as unknown as Headers, headers)
   for (const [name, value] of headers) {
-    if (name === 'set-cookie') {
+    if (name === 'content-type') { continue }
+    if (name === 'vary') {
+      appendVary(event, value)
+    } else if (name === 'set-cookie') {
       appendResponseHeader(event, name, value)
     } else {
       setResponseHeader(event, name, value)
@@ -257,34 +259,6 @@ const THROWN_VALUE = Symbol.for('nuxt:dev:thrown')
 /** Set when the app's own error page could not render. */
 const ERROR_PAGE_HEADER = 'x-nuxt-error-page'
 
-/**
- * Add `value`'s tokens to the response `vary` header, keeping any already
- * present. `*` absorbs everything else, since it means the response varies on
- * all headers.
- */
 function appendVary (event: H3Event, value: string): void {
-  const incoming = parseVary(value)
-  if (!incoming.length) {
-    return
-  }
-  const existing = parseVary(getResponseHeader(event, 'vary'))
-  if (existing.includes('*')) {
-    return
-  }
-  if (incoming.includes('*')) {
-    setResponseHeader(event, 'vary', '*')
-    return
-  }
-  const merged = existing.slice()
-  for (const token of incoming) {
-    if (!merged.includes(token)) {
-      merged.push(token)
-    }
-  }
-  setResponseHeader(event, 'vary', merged.join(', '))
-}
-
-function parseVary (value: number | string | string[] | undefined): string[] {
-  const tokens = Array.isArray(value) ? value : typeof value === 'string' ? value.split(',') : []
-  return tokens.map(token => token.trim().toLowerCase()).filter(Boolean)
+  appendHeaderVary(new NodeResponseHeaders(event.node.res) as unknown as Headers, value)
 }

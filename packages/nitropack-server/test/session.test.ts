@@ -195,6 +195,10 @@ describe('sessions through the h3 request event', () => {
       expect(event.node.res.getHeader('cache-control')).toBe('private, max-age=60')
       event.node.res.end('ok')
     }))
+    app.use('/write-head-headers', eventHandler((event) => {
+      event.node.res.writeHead(200, { 'Cache-Control': 'public, max-age=3600', 'Vary': 'Origin' })
+      event.node.res.end('ok')
+    }))
     app.use('/redirect', eventHandler(event => sendRedirect(event, '/')))
     const fetch = toWebHandler(app)
 
@@ -207,6 +211,11 @@ describe('sessions through the h3 request event', () => {
     expect(await written.text()).toBe('ok')
     expect(written.headers.get('vary')).toBe('cookie')
 
+    const withHeaders = await fetch(new Request('http://localhost/write-head-headers'))
+    expect(await withHeaders.text()).toBe('ok')
+    expect(withHeaders.headers.get('cache-control')).toBe('private, max-age=3600')
+    expect(withHeaders.headers.get('vary')).toBe('cookie, origin')
+
     const redirect = await fetch(new Request('http://localhost/redirect'))
     expect(redirect.status).toBe(302)
     expect(redirect.headers.get('cache-control')).toBe('private')
@@ -218,9 +227,13 @@ describe('sessions through the h3 request event', () => {
       const headers = Object.fromEntries(keyed.filter(name => name in incoming.node.req.headers).map(name => [name, incoming.node.req.headers[name]]))
       const own: Record<string, unknown> = {}
       const res = new Proxy(incoming.node.res, {
-        get: (target, property) => property === 'setHeader'
-          ? (name: string, value: unknown) => { own[name] = value }
-          : property === 'getHeader' ? (name: string) => own[name] : property === 'getHeaders' ? () => own : Reflect.get(target, property, target),
+        get: (target, property) => {
+          if (property === 'setHeader') { return (name: string, value: unknown) => { own[name] = value } }
+          if (property === 'removeHeader') { return (name: string) => { delete own[name] } }
+          if (property === 'getHeader') { return (name: string) => own[name] }
+          if (property === 'getHeaders') { return () => own }
+          return Reflect.get(target, property, target)
+        },
       })
       const event = createEvent(new Proxy(incoming.node.req, { get: (target, property) => property === 'headers' ? headers : Reflect.get(target, property, target) }), res)
       event.context = incoming.context
@@ -251,6 +264,59 @@ describe('sessions through the h3 request event', () => {
     // nitropack does not store a response that is `private`, which one for a cache keyed on the cookie need not be
     expect(await request('/after-middleware')).toMatchObject({ body: {}, headers: { 'cache-control': 'private' } })
     expect(await request('/after-middleware/keyed')).toMatchObject({ body: 'ok', headers: {} })
+  })
+
+  it('normalizes mixed-case headers on cached `resProxy`, marks middleware writes private, and flushes cookies on cached throws', async () => {
+    const signIn = serve(event => updateSession(event, config, { user: 'daniel' }))
+    const cookie = cookieFrom(await signIn(new Request('https://nuxt.com/')))
+    const { clearSession } = await import('../src/runtime/server.ts')
+
+    const app = createSessionApp()
+    app.use('/mixed', cached(defineEventHandler(async (event) => {
+      await getSession(event, config)
+      event.res.headers.append('Vary', 'Accept-Language')
+      return 'ok'
+    }), ['cookie']))
+    app.use('/mutated', defineEventHandler(async (event) => {
+      await updateSession(event, config, { role: 'admin' })
+    }))
+    app.use('/mutated', cached(defineEventHandler(() => 'ok'), ['cookie']))
+    app.use('/throw-clear', cached(defineEventHandler(async (event) => {
+      await clearSession(event, config)
+      throw new Error('revoked')
+    }), ['cookie']))
+    const fetch = toWebHandler(app)
+
+    const mixed = await fetch(new Request('http://localhost/mixed', { headers: { cookie } }))
+    expect(await mixed.json()).toEqual({ body: 'ok', headers: { vary: ['cookie', 'Accept-Language'] } })
+    expect(mixed.headers.get('cache-control')).toBe('private')
+
+    const mutated = await fetch(new Request('http://localhost/mutated', { headers: { cookie } }))
+    expect(await mutated.json()).toMatchObject({ headers: { 'cache-control': 'private' } })
+
+    const thrown = await fetch(new Request('http://localhost/throw-clear', { headers: { cookie } }))
+    expect(thrown.status).toBe(500)
+    expect(thrown.headers.getSetCookie()).toEqual([expect.stringMatching(/^session=;.*Max-Age=0/)])
+  })
+
+  it('strips decoded `content-encoding` from fetched responses and drops moved cookies when a session is updated after', async () => {
+    const app = createSessionApp()
+    app.use('/fetched', defineEventHandler(async (event) => {
+      await getSession(event, config)
+      return Object.defineProperty(
+        new Response('{"ok":true}', { headers: { 'content-encoding': 'zstd', 'content-length': '12', 'cache-control': 'public, max-age=60', 'cdn-cache-control': 'public, max-age=3600', 'surrogate-control': 'max-age=3600' } }),
+        'url',
+        { value: 'https://upstream.example/data' },
+      )
+    }))
+    const fetch = toWebHandler(app)
+
+    const fetched = await fetch(new Request('http://localhost/fetched'))
+    expect(fetched.headers.get('cache-control')).toBe('private, max-age=60')
+    expect(fetched.headers.has('content-encoding')).toBe(false)
+    expect(fetched.headers.has('content-length')).toBe(false)
+    expect(fetched.headers.has('cdn-cache-control')).toBe(false)
+    expect(fetched.headers.has('surrogate-control')).toBe(false)
   })
 
   it('keeps the session of a cached handler apart from the one of the request, whichever is used first', async () => {

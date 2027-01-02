@@ -7,7 +7,7 @@ import { createNuxtRenderer } from 'nuxt/internal/renderer'
 import { encodeDocument } from 'nuxt/internal/renderer/encode'
 
 import { NUXT_ASYNC_CONTEXT, NUXT_LEGACY_H3 } from '#internal/nuxt/nitro-config.mjs'
-import { markCachedSession, toRequestEvent } from '../utils/event'
+import { flushCachedSessionError, markCachedSession, toRequestEvent } from '../utils/event'
 import { applyPrerenderHints } from '../utils/prerender'
 import { setErrorPageCacheControl } from '../utils/cache-control'
 import { toH3Error } from '../utils/error'
@@ -24,6 +24,7 @@ const renderer = createNuxtRenderer(rendererInstance)
 
 const handler: EventHandler = defineRenderHandler(async (event): Promise<Partial<RenderResponse>> => {
   const response = await renderer.fetch(toRequestEvent(event, { nodeResponse: NUXT_LEGACY_H3 })).catch((error: unknown) => {
+    flushCachedSessionError(event)
     throw toH3Error(error)
   })
 
@@ -51,13 +52,15 @@ const handler: EventHandler = defineRenderHandler(async (event): Promise<Partial
   }
 })
 
+const INTERNAL_RENDER_HOOK = Symbol.for('nuxt:internal-render-hook')
+
 /**
  * `render:response` listeners and nitro's cached handlers both expect a string body, so the
  * document is only encoded to bytes when neither will read it.
  */
 function toDocumentBody (event: H3Event, chunks: string[]): RenderResponse['body'] {
-  const listeners = (useNitroApp().hooks as unknown as { _hooks?: Record<string, unknown[] | undefined> })._hooks?.['render:response']
-  if (event.context.cache || listeners?.length) {
+  const listeners = (useNitroApp().hooks as unknown as { _hooks?: Record<string, Array<Record<symbol, unknown>> | undefined> })._hooks?.['render:response']
+  if (event.context.cache || listeners?.some(fn => !(INTERNAL_RENDER_HOOK in fn))) {
     return chunks.join('')
   }
   return encodeDocument(chunks)

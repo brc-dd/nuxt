@@ -2,7 +2,7 @@ import { createError, getRequestHost, getRequestProtocol, getRequestURL, readRaw
 import type { H3Event } from 'h3'
 import { decodePath } from 'ufo'
 import { appendVary } from 'nuxt/internal/renderer/error'
-import { SESSIONS, hasNoStore, keepSessionPrivate } from 'nuxt/internal/renderer/headers'
+import { SESSIONS, hasNoStore, keepSessionPrivate, removeCookies } from 'nuxt/internal/renderer/headers'
 import type { RendererEvent } from 'nuxt/internal/renderer/runtime'
 import type { NuxtRequestContext, RequestEvent } from 'nuxt/schema'
 
@@ -55,37 +55,58 @@ export class NodeResponseHeaders {
     this.res = res
   }
 
+  /** Nitropack's cached `resProxy` stores headers in a plain case-sensitive object, so match case-insensitively. */
+  private keysFor (name: string): string[] {
+    const lower = name.toLowerCase()
+    return Object.keys(this.res.getHeaders()).filter(key => key.toLowerCase() === lower)
+  }
+
   get (name: string): string | null {
-    const value = this.res.getHeader(name)
-    if (value === undefined) { return null }
-    return Array.isArray(value) ? value.join(', ') : String(value)
+    const keys = this.keysFor(name)
+    if (!keys.length) { return null }
+    const values = keys.flatMap((key) => {
+      const value = this.res.getHeader(key)
+      return value === undefined ? [] : Array.isArray(value) ? value.map(String) : [String(value)]
+    })
+    return values.length ? values.join(', ') : null
   }
 
   has (name: string): boolean {
-    return this.res.hasHeader(name)
+    return this.keysFor(name).length > 0
   }
 
   set (name: string, value: string): void {
-    this.res.setHeader(name, value)
+    const lower = name.toLowerCase()
+    for (const key of this.keysFor(lower)) {
+      if (key !== lower) { this.res.removeHeader(key) }
+    }
+    this.res.setHeader(lower, value)
   }
 
   append (name: string, value: string): void {
-    const existing = this.res.getHeader(name)
-    if (existing === undefined) {
-      this.res.setHeader(name, value)
-      return
+    const lower = name.toLowerCase()
+    const existing: string[] = []
+    for (const key of this.keysFor(lower)) {
+      const current = this.res.getHeader(key)
+      if (current !== undefined) {
+        existing.push(...(Array.isArray(current) ? current.map(String) : [String(current)]))
+      }
+      if (key !== lower) { this.res.removeHeader(key) }
     }
-    this.res.setHeader(name, Array.isArray(existing) ? [...existing, value] : [String(existing), value])
+    this.res.setHeader(lower, existing.length ? [...existing, value] : value)
   }
 
   delete (name: string): void {
-    this.res.removeHeader(name)
+    for (const key of this.keysFor(name)) {
+      this.res.removeHeader(key)
+    }
   }
 
   getSetCookie (): string[] {
-    const value = this.res.getHeader('set-cookie')
-    if (value === undefined) { return [] }
-    return Array.isArray(value) ? value.map(String) : [String(value)]
+    return this.keysFor('set-cookie').flatMap((key) => {
+      const value = this.res.getHeader(key)
+      return value === undefined ? [] : Array.isArray(value) ? value.map(String) : [String(value)]
+    })
   }
 
   * entries (): IterableIterator<[string, string]> {
@@ -93,12 +114,13 @@ export class NodeResponseHeaders {
     for (const name of Object.keys(headers).sort()) {
       const value = headers[name]
       if (value === undefined) { continue }
-      if (name === 'set-cookie' && Array.isArray(value)) {
+      const lower = name.toLowerCase()
+      if (lower === 'set-cookie' && Array.isArray(value)) {
         for (const entry of value) {
-          yield [name, entry]
+          yield [lower, entry]
         }
       } else {
-        yield [name, Array.isArray(value) ? value.join(', ') : String(value)]
+        yield [lower, Array.isArray(value) ? value.join(', ') : String(value)]
       }
     }
   }
@@ -338,13 +360,28 @@ function toOneShotStream (event: H3Event, req: H3Event['node']['req'] & Record<P
  */
 export function markCachedSession (event: H3Event): void {
   const options = (event.context.cache as { options?: { varies?: string[] } } | undefined)?.options
-  const sessions = (event.context as { [SESSIONS]?: { used?: boolean, res?: H3Event['node']['res'] } })[SESSIONS]
-  // a cache keyed on the cookie only gives the response to the visitor it was made for
-  if (!options || !sessions?.used || options.varies?.some(name => name.toLowerCase() === 'cookie')) { return }
+  const sessions = (event.context as { [SESSIONS]?: { used?: boolean, written?: Map<string, string>, res?: H3Event['node']['res'] } })[SESSIONS]
+  if (!options || !sessions) { return }
   const headers = new NodeResponseHeaders(event.node.res) as unknown as Headers
+  const outer = sessions.res && sessions.res !== event.node.res ? new NodeResponseHeaders(sessions.res) as unknown as Headers : undefined
+  // drop superseded outer cookies before nitropack appends those of the cached handler
+  if (outer) {
+    removeCookies(outer, headers)
+  }
+  const cookieKeyed = options.varies?.some(name => name.toLowerCase() === 'cookie')
+  // a cache keyed on the cookie only serves the visitor it was made for, unless middleware wrote or minted a session
+  if (!sessions.used || (cookieKeyed && !sessions.written?.size)) {
+    if (outer && sessions.used) {
+      const cacheControl = outer.get('cache-control')
+      if (cacheControl && hasNoStore(cacheControl) && !hasNoStore(headers.get('cache-control'))) {
+        headers.set('cache-control', cacheControl)
+      }
+      appendVary(headers, outer.get('vary') || '')
+    }
+    return
+  }
   // nitropack sends the `cache-control` and `vary` of a cached handler in place of those the request has by then
-  if (sessions.res && sessions.res !== event.node.res) {
-    const outer = new NodeResponseHeaders(sessions.res)
+  if (outer) {
     const cacheControl = outer.get('cache-control')
     if (cacheControl && (!headers.has('cache-control') || (hasNoStore(cacheControl) && !hasNoStore(headers.get('cache-control'))))) {
       headers.set('cache-control', cacheControl)
@@ -352,6 +389,27 @@ export function markCachedSession (event: H3Event): void {
     appendVary(headers, outer.get('vary') || '')
   }
   keepSessionPrivate(headers)
+}
+
+/**
+ * Copy session cookies and privacy headers staged on a cached handler's `resProxy` back to the
+ * outer response when the handler throws, before nitropack discards `resProxy`.
+ */
+export function flushCachedSessionError (event: H3Event): void {
+  const sessions = (event.context as { [SESSIONS]?: { res?: H3Event['node']['res'] } })[SESSIONS]
+  if (!event.context?.cache || !sessions?.res || sessions.res === event.node.res) { return }
+  const inner = new NodeResponseHeaders(event.node.res) as unknown as Headers
+  const outer = new NodeResponseHeaders(sessions.res) as unknown as Headers
+  const cookies = inner.getSetCookie()
+  if (cookies.length) {
+    removeCookies(outer, inner)
+    for (const cookie of cookies) { outer.append('set-cookie', cookie) }
+  }
+  const cacheControl = inner.get('cache-control')
+  if (cacheControl && hasNoStore(cacheControl) && !hasNoStore(outer.get('cache-control'))) {
+    outer.set('cache-control', cacheControl)
+  }
+  appendVary(outer, inner.get('vary') || '')
 }
 
 export const PORTABLE_EVENT = '~portable'
