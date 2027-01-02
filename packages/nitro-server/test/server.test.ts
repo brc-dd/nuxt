@@ -290,3 +290,36 @@ describe('session helpers in a cached route', () => {
     expect((await read()).data).toEqual({})
   })
 })
+
+describe('createEvent', () => {
+  it('moves only the error headers that a render already carries', async () => {
+    const { createEvent } = await import('../src/runtime/utils/base')
+    const event = new H3Event(new Request('http://127.0.0.1/'))
+    for (const headers of [event.res.headers, event.res.errHeaders]) {
+      headers.set('vary', 'cookie')
+      headers.set('cache-control', 'private')
+      headers.append('set-cookie', 'session=1')
+    }
+    event.res.headers.append('vary', 'accept-language')
+    event.res.headers.set('x-frame-options', 'SAMEORIGIN')
+    event.res.errHeaders.set('x-frame-options', 'DENY')
+    event.res.errHeaders.append('set-cookie', 'failed=1')
+    event.res.errHeaders.append('set-cookie', 'preference=; Max-Age=0; Path=/; Secure; Partitioned')
+    event.res.headers.append('set-cookie', 'preference=light; Path=/; Secure')
+
+    const render = createEvent(event.req as never, event)
+    expect([...render.res.headers]).toEqual([
+      ['cache-control', 'private'],
+      ['set-cookie', 'session=1'],
+      ['set-cookie', 'preference=light; Path=/; Secure'],
+      ['vary', 'cookie, accept-language'],
+      ['x-frame-options', 'SAMEORIGIN'],
+    ])
+    expect([...event.res.headers]).toEqual([])
+    expect([...event.res.errHeaders]).toEqual([
+      ['set-cookie', 'failed=1'],
+      ['set-cookie', 'preference=; Max-Age=0; Path=/; Secure; Partitioned'],
+      ['x-frame-options', 'DENY'],
+    ])
+  })
+})
