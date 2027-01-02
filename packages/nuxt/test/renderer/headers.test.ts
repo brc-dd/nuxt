@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { SESSIONS, copyHeaders, finishSessionResponse, keepResponseHeaders, keepSessionPrivate, mutableResponse, privateCacheControl } from '../../src/runtime/server/renderer/headers'
+import { SESSIONS, copyHeaders, finishSessionResponse, hasNoStore, keepResponseHeaders, keepSessionPrivate, mutableResponse, privateCacheControl, removeCookies } from '../../src/runtime/server/renderer/headers'
 
 describe('privateCacheControl', () => {
   it.each([
@@ -11,11 +11,24 @@ describe('privateCacheControl', () => {
     ['no-cache="set-cookie, public"', 200, 'private, no-store'],
     ['public-custom, max-age=60', 200, 'private, public-custom, max-age=60'],
     ['no-store', 200, 'private, no-store'],
+    ['', 301, 'private, no-cache'],
+    ['', 308, 'private, no-cache'],
     ['', 410, 'private, no-cache'],
     ['private', 410, 'private, no-cache'],
+    ['must-revalidate', 410, 'private, must-revalidate, no-cache'],
+    ['no-store', 410, 'private, no-store'],
     ['public, max-age=60', 404, 'private, max-age=60'],
   ])('normalises %j (status %i) to %j', (value, status, expected) => {
     expect(privateCacheControl(value, status)).toBe(expected)
+  })
+})
+
+describe('hasNoStore', () => {
+  it('matches the directive token without false positives in quoted arguments', () => {
+    expect(hasNoStore('no-store')).toBe(true)
+    expect(hasNoStore('private, no-store')).toBe(true)
+    expect(hasNoStore('no-cache="set-cookie, no-store"')).toBe(false)
+    expect(hasNoStore('x-no-store=1')).toBe(false)
   })
 })
 
@@ -78,15 +91,72 @@ describe('keepResponseHeaders', () => {
     }
     keepResponseHeaders(unmarked, new Response('cached', { headers: { 'cache-control': 'max-age=60' } }))
     expect(unmarked.res.headers.get('cache-control')).toBe('public, max-age=60, s-maxage=60')
+
+    // errHeaders cache-control is cleared when response sets its own, and no-store on headers is mirrored to errHeaders
+    const errWithRule = {
+      res: {
+        headers: new Headers({ 'cache-control': 'private' }),
+        errHeaders: new Headers({ 'cache-control': 'public, max-age=3600' }),
+      },
+      [SESSIONS]: { entries: new Map([['nuxt-session', {}]]), used: true },
+    }
+    keepResponseHeaders(errWithRule, new Response('denied', { status: 401, headers: { 'cache-control': 'no-store' } }))
+    expect(errWithRule.res.headers.has('cache-control')).toBe(false)
+    expect(errWithRule.res.errHeaders.has('cache-control')).toBe(false)
+
+    const errWithNoStore = {
+      res: {
+        headers: new Headers({ 'cache-control': 'private, no-store' }),
+        errHeaders: new Headers({ 'cache-control': 'public, max-age=3600' }),
+      },
+      [SESSIONS]: { entries: new Map([['nuxt-session', {}]]), used: true },
+    }
+    keepResponseHeaders(errWithNoStore, new Response('denied', { status: 401, headers: { 'cache-control': 'public, max-age=60' } }))
+    expect(errWithNoStore.res.errHeaders.get('cache-control')).toBe('no-store')
+
+    // a malformed Set-Cookie without `=` does not drop a real session cookie
+    const malformed = {
+      res: { headers: new Headers({ 'set-cookie': 'nuxt-session=real; Path=/' }) },
+      [SESSIONS]: { entries: new Map([['nuxt-session', {}]]), used: true },
+    }
+    keepResponseHeaders(malformed, new Response('ok', { headers: { 'set-cookie': 'nuxt-session; Path=/' } }))
+    expect(malformed.res.headers.getSetCookie()).toEqual(['nuxt-session=real; Path=/'])
   })
 })
 
 describe('copyHeaders', () => {
   it('leaves out what describes the encoded body of a response that `fetch()` has decoded', () => {
+    for (const encoding of ['gzip', 'x-gzip', 'deflate', 'br', 'zstd', 'gzip, zstd']) {
+      const headers = { 'content-encoding': encoding, 'content-length': '96', 'content-type': 'application/json' }
+      const fetched = Object.defineProperty(new Response('{}', { headers }), 'url', { value: 'https://nuxt.com/api' })
+      expect(Object.fromEntries(copyHeaders(fetched)), encoding).toEqual({ 'content-type': 'application/json' })
+    }
     const headers = { 'content-encoding': 'gzip', 'content-length': '96', 'content-type': 'application/json' }
-    const fetched = Object.defineProperty(new Response('{}', { headers }), 'url', { value: 'https://nuxt.com/api' })
-    expect(Object.fromEntries(copyHeaders(fetched))).toEqual({ 'content-type': 'application/json' })
     expect(Object.fromEntries(copyHeaders(new Response('{}', { headers })))).toEqual(headers)
+
+    // null-body (HEAD/304) and encodings undici does not auto-decode keep their headers
+    const head = Object.defineProperty(new Response(null, { status: 304, headers }), 'url', { value: 'https://nuxt.com/api' })
+    expect(Object.fromEntries(copyHeaders(head))).toEqual(headers)
+    for (const encoding of ['x-deflate', 'x-br', 'gzip,']) {
+      const raw = { 'content-encoding': encoding, 'content-length': '96', 'content-type': 'text/plain;charset=UTF-8' }
+      const fetched = Object.defineProperty(new Response('raw', { headers: raw }), 'url', { value: 'https://nuxt.com/api' })
+      expect(Object.fromEntries(copyHeaders(fetched)), encoding).toEqual(raw)
+    }
+  })
+})
+
+describe('removeCookies', () => {
+  it('ignores malformed cookies without `=`, resets invalid trailing Path, and recognizes Partitioned=', () => {
+    const staged = new Headers()
+    staged.append('set-cookie', 'a=1; Path=/')
+    staged.append('set-cookie', 'b=1')
+    staged.append('set-cookie', 'c=1; Path=/; Secure; Partitioned')
+    const sent = new Headers()
+    sent.append('set-cookie', 'a; Path=/')
+    sent.append('set-cookie', 'b=2; Path=/foo; Path=invalid')
+    sent.append('set-cookie', 'c=2; Path=/; Secure; Partitioned=')
+    removeCookies(staged, sent)
+    expect(staged.getSetCookie()).toEqual(['a=1; Path=/'])
   })
 })
 
@@ -116,9 +186,11 @@ describe('finishSessionResponse', () => {
     expect(pub.headers.get('cache-control')).toBe('public, max-age=60')
     expect(pub.headers.get('vary')).toBeNull()
 
-    const headers = new Headers({ vary: '*' })
+    const headers = new Headers({ 'vary': '*', 'cdn-cache-control': 'public, max-age=3600', 'surrogate-control': 'max-age=3600' })
     keepSessionPrivate(headers)
     expect(headers.get('vary')).toBe('*')
     expect(headers.get('cache-control')).toBe('private')
+    expect(headers.has('cdn-cache-control')).toBe(false)
+    expect(headers.has('surrogate-control')).toBe(false)
   })
 })

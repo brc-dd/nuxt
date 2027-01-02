@@ -1,5 +1,6 @@
 import type { CookieSerializeOptions } from '../app/types/cookie'
 import { serialize } from 'cookie-es'
+import { klona } from 'klona'
 import type { RequestEvent } from 'nuxt/schema'
 
 import { createError } from '../app/error'
@@ -83,6 +84,8 @@ interface SessionEntry {
   loading: Promise<Session<any>>
   /** Set once loaded. */
   session?: Session<any>
+  /** Cookie value this cached entry was loaded from, if any. */
+  sealed?: string
   /** Whether the session was created for the request and no cookie carries it yet. */
   unsaved: boolean
   /** The last write started, which the next one waits for. It never rejects. */
@@ -96,6 +99,8 @@ interface EventSessions {
   entries: Map<string, SessionEntry>
   /** Whether the response depends on a session. */
   used?: boolean
+  /** Session names read outside a cached route. */
+  read?: Set<string>
   /** The cookie last written for each session. */
   written?: Map<string, string>
   /** The cookies written before those, which a response has taken with it. */
@@ -166,7 +171,7 @@ export async function getSession<T extends SessionData = SessionData> (event: Se
   if (entry.unsaved) {
     await writeSession(event, config, entry)
   }
-  return getEntry(event, config).loading as Promise<Session<T>>
+  return (sessionsOf(event).entries.get(entryKey(event, config)) ?? entry).loading as Promise<Session<T>>
 }
 
 /**
@@ -179,7 +184,7 @@ export async function updateSession<T extends SessionData = SessionData> (event:
   const entry = getEntry(event, config)
   await entry.loading
   await writeSession(event, config, entry, update as SessionUpdate)
-  return getEntry(event, config).loading as Promise<Session<T>>
+  return (sessionsOf(event).entries.get(entryKey(event, config)) ?? entry).loading as Promise<Session<T>>
 }
 
 /** Write the session once the writes before it are done, unless it is cleared by then. Without an `update`, it is only written if it is unsaved. */
@@ -198,7 +203,7 @@ async function writeSession (event: SessionEvent, config: SessionConfig, entry: 
     if (!isCurrent() || (update === undefined && !entry.unsaved)) {
       return
     }
-    before = { ...data }
+    before = klona(data)
     Object.assign(data, typeof update === 'function' ? update(data) : update)
     const cookie = await buildSessionCookie(config, name, id, data)
     if (isCurrent()) {
@@ -229,9 +234,15 @@ export async function clearSession (event: SessionEvent, config: SessionConfig =
   const cookie = serialize(name, '', { ...cookieOptions(config), maxAge: 0, expires: undefined })
   const session = createSession()
   setSessionCookie(event, name, cookie)
+  const { entries } = sessionsOf(event)
+  const cachedKey = `${name};cached`
+  const cachedSealed = isCached(event) ? getCookie(event, name) : entries.get(cachedKey)?.sealed
   const cleared: SessionEntry = { loading: Promise.resolve(session), session, unsaved: false, writing: Promise.resolve() }
-  // a cached route expires the cookie of the visitor too, whose session middleware may hold
-  sessionsOf(event).entries.set(entryKey(event, config), cleared).set(name, cleared)
+  // a cached route expires the cookie of the visitor too, and a clear outside the cache cancels any in-flight cached write
+  entries.set(name, cleared)
+  if (isCached(event) || entries.has(cachedKey)) {
+    entries.set(cachedKey, cachedSealed !== undefined ? { ...cleared, sealed: cachedSealed } : cleared)
+  }
 }
 
 /** The event with the request it has now, which a cached route replaces while a call waits. */
@@ -249,10 +260,12 @@ function isCached (event: SessionsEvent): boolean {
   return event.req.headers !== sessionsOf(event).request.headers
 }
 
-/** A session a cached route has no cookie for is kept apart from the one middleware uses. */
+/** A session a cached route has no matching cookie for is kept apart from the one middleware uses. */
 function entryKey (event: SessionsEvent, config: SessionConfig): string {
   const name = sessionName(config)
-  return isCached(event) && !getCookie(event, name) ? `${name};cached` : name
+  if (!isCached(event)) { return name }
+  const sealed = getCookie(event, name)
+  return !sealed || sealed !== getCookie({ req: sessionsOf(event).request }, name) ? `${name};cached` : name
 }
 
 /** The entry of the session, which starts to load when it is first asked for. */
@@ -265,14 +278,15 @@ function getEntry (event: SessionEvent, config: SessionConfig): SessionEntry {
   } catch {
     // the response has already started, which does not stop the session from being read
   }
+  const sealed = key !== name ? getCookie(event, name) : undefined
   const existing = entries.get(key)
-  if (existing) {
+  if (existing && (key === name || existing.sealed === sealed)) {
     return existing
   }
-  const entry = { unsaved: false, writing: Promise.resolve() } as SessionEntry
+  const entry = { sealed, unsaved: false, writing: Promise.resolve() } as SessionEntry
   const load = async () => {
     try {
-      const stored = await readSession(config, name, getCookie(event, name))
+      const stored = await readSession(config, name, key !== name ? sealed : getCookie(event, name))
       // a cached route may not have been given the cookie the visitor has
       entry.unsaved = !stored && !isCached(event)
       return entry.session = stored ?? createSession()
@@ -306,6 +320,9 @@ async function readSession (config: SessionConfig, name: string, sealed: string 
 }
 
 async function buildSessionCookie (config: SessionConfig, name: string, id: string, data: SessionData): Promise<string> {
+  if (config.maxAge !== undefined && config.maxAge < 0) {
+    return serialize(name, '', { ...cookieOptions(config), maxAge: 0, expires: undefined })
+  }
   const fail = (message: string, cause?: unknown) => createError({ status: 500, unhandled: true, message: `Session cookie \`${name}\` ${message}`, cause })
   const payload: SealedSession<SessionData> = { nuxt: PAYLOAD_VERSION, id, data }
   // in milliseconds, and low enough to add to the current time
@@ -328,17 +345,29 @@ function responseHeaders ({ res }: SessionEvent): Headers[] {
 /** Keep a shared cache from serving a response that depends on the session to someone else. */
 function markResponse (event: SessionsEvent, name: string, written = false): void {
   const sessions = sessionsOf(event)
-  const keyed = !!getCookie(event, name)
+  const cached = isCached(event)
+  if (!cached) {
+    (sessions.read ??= new Set()).add(name)
+  }
+  const cachedRead = cached && !written
+  const keyed = cachedRead && !!getCookie(event, name)
   // a cached route can be stored while it only reads a session: the one its cache is keyed on, or an empty
-  // one, unless middleware has used a session, whose data it may have been given
-  const stored = isCached(event) && !written && (keyed || !sessions.used)
+  // one, unless middleware has written a session or read one that this cache is not keyed on
+  const allMiddlewareKeyed = !sessions.written?.size
+    && (!sessions.read?.size || [...sessions.read].every((readName) => {
+      const cookie = getCookie(event, readName)
+      return !!cookie && cookie === getCookie({ req: sessions.request }, readName)
+    }))
+  const stored = cachedRead && (!sessions.used || (keyed && allMiddlewareKeyed))
   if (stored && !keyed) { return }
+  if (!stored) {
+    sessions.used = true
+  }
   for (const headers of responseHeaders(event)) {
     appendVary(headers, 'cookie')
   }
   if (!stored) {
     keepSessionPrivate(event.res.headers)
-    sessions.used = true
   }
 }
 
@@ -347,8 +376,8 @@ function setSessionCookie (event: SessionEvent, name: string, cookie: string): v
   markResponse(event, name, true)
   const sessions = sessionsOf(event)
   const previous = sessions.written?.get(name)
-  // a cookie that is no longer staged has left with a response, such as that of a render, which this write comes after
-  if (previous && !event.res.headers.getSetCookie().includes(previous)) {
+  // a non-empty cookie that is no longer staged has left with a response, such as that of a render, which this write comes after
+  if (previous && !previous.startsWith(`${name}=;`) && !event.res.headers.getSetCookie().includes(previous)) {
     (sessions.moved ??= new Set()).add(previous)
   }
   ;(sessions.written ??= new Map()).set(name, cookie)

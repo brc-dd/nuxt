@@ -246,6 +246,21 @@ describe('a request replaced while it is handled', () => {
     expect((await getSession(cleared, config)).data).toEqual({})
   })
 
+  it('loads the new cookie when a replaced request carries a different session cookie', async () => {
+    const alice = event()
+    await updateSession(alice, config, { user: 'alice' })
+    const bob = event()
+    await updateSession(bob, config, { user: 'bob' })
+
+    const e = event(sessionCookie(alice))
+    expect((await getSession(e, config)).data).toEqual({ user: 'alice' })
+
+    replaceRequest(e, sessionCookie(bob))
+    expect((await getSession(e, config)).data).toEqual({ user: 'bob' })
+    await clearSession(e, config)
+    expect((await getSession(e, config)).data).toEqual({})
+  })
+
   it('keeps the session when only the request object is replaced', async () => {
     const e = event()
     await updateSession(e, config, { user: 'daniel' })
@@ -333,6 +348,12 @@ describe('a cookie that cannot be unsealed', () => {
     await expect(getSession(event(cookie), { password: 'short' })).rejects.toThrow(RangeError)
     await expect(getSession(event(cookie), { password: new Uint8Array(16) })).rejects.toThrow(RangeError)
     await expect(getSession(event(cookie), { password: 123 as unknown as SessionPassword })).rejects.toThrow(TypeError)
+    // invalid passwords also throw on legacy Fe26.2 cookies, including inside cached routes
+    const legacy = 'nuxt-session=Fe26.2*x'
+    await expect(getSession(event(legacy), { password: 'short' })).rejects.toThrow(RangeError)
+    await expect(getSession(event(legacy), { password: 123 as unknown as SessionPassword })).rejects.toThrow(TypeError)
+    const oversized = `nuxt-session=Fe26.2*${'a'.repeat(9000)}`
+    expect((await getSession(event(oversized), config)).data).toEqual({})
   })
 
   it('starts an empty session for a legacy payload whose `data` is not a plain object', async () => {
@@ -606,26 +627,27 @@ describe('session data', () => {
     })).rejects.toMatchObject({ status: 500 })
     await expect(updateSession(e, config, { blob: 'x'.repeat(5000) })).rejects.toMatchObject({ status: 500 })
 
+    // nested mutations are rolled back too
+    await updateSession(e, config, { roles: ['user'] })
+    await expect(updateSession(e, config, (data) => {
+      (data.roles as string[]).push('admin')
+      return { bad: new Date() }
+    })).rejects.toMatchObject({ status: 500 })
+
     const current = await getSession(e, config)
-    expect(current.data).toEqual({ user: 'daniel' })
+    expect(current.data).toEqual({ user: 'daniel', roles: ['user'] })
     expect(Object.getOwnPropertySymbols(current.data)).toEqual([])
 
     await updateSession(e, config, { visits: 1 })
-    expect((await getSession(event(sessionCookie(e)), config)).data).toEqual({ user: 'daniel', visits: 1 })
+    expect((await getSession(event(sessionCookie(e)), config)).data).toEqual({ user: 'daniel', roles: ['user'], visits: 1 })
   })
 
   it('expires a session with a negative `maxAge` at once', async () => {
-    vi.useFakeTimers()
-    try {
-      const expired = { ...config, maxAge: -10 }
-      const e = event()
-      await updateSession(e, expired, { user: 'daniel' })
-      expect(e.res.headers.getSetCookie()[0]).toContain('Max-Age=0')
-      vi.advanceTimersByTime(61_000) // past the clock skew that is tolerated
-      expect((await getSession(event(sessionCookie(e)), expired)).data).toEqual({})
-    } finally {
-      vi.useRealTimers()
-    }
+    const expired = { ...config, maxAge: -10 }
+    const e = event()
+    await updateSession(e, expired, { user: 'daniel' })
+    expect(e.res.headers.getSetCookie()[0]).toContain('Max-Age=0')
+    expect((await getSession(event(sessionCookie(e)), expired)).data).toEqual({})
   })
 
   it('accepts a `maxAge` longer than any real lifetime and fractional `maxAge` values', async () => {
@@ -946,6 +968,37 @@ describe('the `vary` and `cache-control` headers', () => {
 
     expect(Object.fromEntries(await replaced(false))).toEqual({ 'cache-control': 'private', 'vary': 'cookie' })
     expect(Object.fromEntries(await replaced(true))).toEqual({ vary: 'cookie' })
+
+    // when middleware wrote a session or read a different session not present in the cached request, the response is marked private
+    const mutated = event(cookie)
+    await updateSession(mutated, config, { role: 'admin' })
+    Object.assign(mutated, { req: new Request('https://nuxt.com/', { headers: { cookie } }), res: { headers: new Headers() } })
+    await getSession(mutated, config)
+    expect(mutated.res.headers.get('cache-control')).toBe('private')
+
+    const auth = event()
+    await updateSession(auth, { ...config, name: 'auth' }, { user: 'alice' })
+    const prefs = event()
+    await updateSession(prefs, { ...config, name: 'prefs' }, { theme: 'dark' })
+    const multi = event(`${sessionCookie(auth, 'auth')}; ${sessionCookie(prefs, 'prefs')}`)
+    await getSession(multi, { ...config, name: 'auth' })
+    Object.assign(multi, { req: new Request('https://nuxt.com/', { headers: { cookie: sessionCookie(prefs, 'prefs') } }), res: { headers: new Headers() } })
+    await getSession(multi, { ...config, name: 'prefs' })
+    expect(multi.res.headers.get('cache-control')).toBe('private')
+  })
+
+  it('cancels an in-flight cached write when `clearSession` runs on the outer event', async () => {
+    const e = event()
+    const outer = await useSession(e, config)
+    const cached = { req: new Request(e.req.url), url: e.url, res: e.res, context: e.context, [Symbol.for('nuxt:sessions')]: (e as unknown as Record<symbol, unknown>)[Symbol.for('nuxt:sessions')] }
+    const { release, started } = holdSeals(index => index === 0)
+    const writing = updateSession(cached as RequestEvent, config, { stale: true })
+    await vi.waitFor(() => expect(started()).toBe(1))
+    await outer.clear()
+    release()
+    await writing
+    expect(e.res.headers.getSetCookie()).toEqual([expect.stringMatching(/^nuxt-session=;.*Max-Age=0/)])
+    expect((await getSession(cached as RequestEvent, config)).data).toEqual({})
   })
 
   it('does not take what an app keeps in `event.context.cache` for a cached route', async () => {

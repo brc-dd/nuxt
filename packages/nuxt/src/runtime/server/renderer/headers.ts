@@ -14,21 +14,27 @@ export function keepDocumentDirectives (policy: string, previous: string | null 
 }
 
 /**
- * Layer `overlay` onto `base`, appending `set-cookie` values `base` lacks.
+ * Layer `overlay` onto `base`, merging `vary` and appending `set-cookie` values `base` lacks.
  *
  * @internal
  */
-export function mergeHeaders (base: Headers, overlay: Headers): Headers {
+export function mergeHeaders (base: Headers, overlay: Headers, ignore?: Set<string>): Headers {
   for (const [name, value] of overlay) {
-    if (name === 'set-cookie') { continue }
-    base.set(name, value)
+    if (name === 'set-cookie' || ignore?.has(name)) { continue }
+    if (name === 'vary') {
+      appendVary(base, value)
+    } else {
+      base.set(name, value)
+    }
   }
-  const cookies = overlay.getSetCookie()
-  if (cookies.length) {
-    const existing = new Set(base.getSetCookie())
-    for (const cookie of cookies) {
-      if (!existing.has(cookie)) {
-        base.append('set-cookie', cookie)
+  if (!ignore?.has('set-cookie')) {
+    const cookies = overlay.getSetCookie()
+    if (cookies.length) {
+      const existing = new Set(base.getSetCookie())
+      for (const cookie of cookies) {
+        if (!existing.has(cookie)) {
+          base.append('set-cookie', cookie)
+        }
       }
     }
   }
@@ -49,19 +55,28 @@ export function keepResponseHeaders (event: { res: { headers: Headers, errHeader
   const own = (response as { headers?: unknown } | undefined)?.headers
   if (!sessions?.used || !(own instanceof Headers)) { return }
   const { headers, errHeaders = headers } = event.res
-  if (own.has('cache-control') && !hasNoStore(headers.get('cache-control'))) {
-    headers.delete('cache-control')
+  // mirror `no-store` onto `errHeaders` so a 4xx/5xx `Response` cannot drop it
+  if (hasNoStore(headers.get('cache-control')) && errHeaders !== headers && !hasNoStore(errHeaders.get('cache-control'))) {
+    errHeaders.set('cache-control', 'no-store')
   }
-  const nameOf = (cookie: string) => cookie.split('=', 1)[0]!.trim()
+  if (own.has('cache-control')) {
+    for (const staged of new Set([headers, errHeaders])) {
+      if (!hasNoStore(staged.get('cache-control'))) {
+        staged.delete('cache-control')
+      }
+    }
+  }
+  const nameOf = (cookie: string) => {
+    const eq = cookie.indexOf('=')
+    return eq === -1 ? '' : cookie.slice(0, eq).trim()
+  }
   const replaced = own.getSetCookie()
     // a cookie that left with the response before a session was written again is a copy, which that write replaces
     .filter(cookie => !sessions.moved?.has(cookie))
     .map(nameOf)
-    .filter(name => sessions.entries.has(name) || sessions.entries.has(`${name};cached`))
+    .filter(name => name && (sessions.entries.has(name) || sessions.entries.has(`${name};cached`)))
   for (const staged of replaced.length ? new Set([headers, errHeaders]) : []) {
-    const kept = staged.getSetCookie().filter(cookie => !replaced.includes(nameOf(cookie)))
-    staged.delete('set-cookie')
-    for (const cookie of kept) { staged.append('set-cookie', cookie) }
+    replaceCookies(staged, staged.getSetCookie().filter(cookie => !replaced.includes(nameOf(cookie))))
   }
 }
 
@@ -92,7 +107,7 @@ export function mutableResponse (response: Response): Response {
  */
 export function copyHeaders (response: Response): Headers {
   const headers = new Headers(response.headers)
-  if (response.url && /^(?:\s*(?:x-)?(?:gzip|deflate|br)\s*(?:,|$))+$/i.test(headers.get('content-encoding') || '')) {
+  if (response.url && response.body && /^\s*(?:x-gzip|gzip|deflate|br|zstd)(?:\s*,\s*(?:x-gzip|gzip|deflate|br|zstd))*\s*$/i.test(headers.get('content-encoding') || '')) {
     headers.delete('content-encoding')
     headers.delete('content-length')
   }
@@ -113,7 +128,7 @@ export function finishSessionResponse (event: object, response: Response): Respo
 
 /** @internal */
 export function hasNoStore (value: string | null | undefined): boolean {
-  return /(?:^|,)\s*no-store(?=$|[=\s,])/i.test(value || '')
+  return /(?:^|,)\s*no-store(?=$|[\s,])/i.test((value || '').replace(/"(?:\\.|[^"\\])*"/g, ''))
 }
 
 /** @internal */
@@ -130,6 +145,19 @@ export function usesSession (event: object): boolean {
 export function keepSessionPrivate (headers: Headers, status?: number): void {
   appendVary(headers, 'cookie')
   headers.set('cache-control', privateCacheControl(headers.get('cache-control') || '', status))
+  headers.delete('cdn-cache-control')
+  headers.delete('surrogate-control')
+}
+
+/**
+ * The `cache-control` value without the leading `private` a session added, so error cache-control
+ * inspects the route's own directives.
+ *
+ * @internal
+ */
+export function stripSessionPrivate (event: object, value: string | null | undefined): string | undefined {
+  if (!value) { return undefined }
+  return usesSession(event) ? value.replace(/^private(?:, |$)/, '') || undefined : value
 }
 
 /**
@@ -141,8 +169,10 @@ export function privateCacheControl (value = '', status = 200): string {
   // a quoted value can have commas in it
   const directives = value.includes('"') ? ['no-store'] : value.split(',').map(directive => directive.trim())
   const kept = directives.filter(directive => directive && !/^(?:public|private|s-maxage)(?=$|[=\s])/i.test(directive))
-  // a browser may keep an error, such as a `410`, for as long as it likes
-  return ['private', ...(status < 400 || kept.length ? kept : ['no-cache'])].join(', ')
+  // a browser may keep a redirect (301/308) or an error (such as a `410`) unless freshness is bounded
+  const needsNoCache = (status >= 400 || status === 301 || status === 308)
+    && !kept.some(directive => /^(?:no-cache|no-store|max-age)(?=$|[=\s])/i.test(directive))
+  return ['private', ...kept, ...(needsNoCache ? ['no-cache'] : [])].join(', ')
 }
 
 /**
@@ -154,32 +184,44 @@ export function removeCookies (headers: Headers, sent: Headers): void {
   const existing = headers.getSetCookie()
   const sentCookies = sent.getSetCookie()
   if (!existing.length || !sentCookies.length) { return }
-  const keys = new Set(sentCookies.map(cookieKey))
-  const kept = existing.filter(cookie => !keys.has(cookieKey(cookie)))
+  const keys = new Set(sentCookies.map(cookieKey).filter(Boolean))
+  if (!keys.size) { return }
+  const kept = existing.filter((cookie) => {
+    const key = cookieKey(cookie)
+    return !key || !keys.has(key)
+  })
+  if (kept.length === existing.length) { return }
+  replaceCookies(headers, kept)
+}
+
+function replaceCookies (headers: Headers, cookies: string[]): void {
   headers.delete('set-cookie')
-  for (const cookie of kept) {
+  for (const cookie of cookies) {
     headers.append('set-cookie', cookie)
   }
 }
 
 function cookieKey (cookie: string): string {
   const [pair, ...attrs] = cookie.split(';')
+  const pairEq = pair!.indexOf('=')
+  if (pairEq === -1) { return '' }
   let domain = ''
   let path = ''
   let partitioned = ''
   for (const attr of attrs) {
     const eq = attr.indexOf('=')
-    if (eq === -1) {
-      if (attr.trim().toLowerCase() === 'partitioned') { partitioned = '1' }
+    const key = (eq === -1 ? attr : attr.slice(0, eq)).trim().toLowerCase()
+    if (key === 'partitioned') {
+      partitioned = '1'
       continue
     }
-    const key = attr.slice(0, eq).trim().toLowerCase()
+    if (eq === -1) { continue }
     const value = attr.slice(eq + 1).trim()
     if (key === 'domain' && value) {
       domain = value.replace(/^\./, '').toLowerCase()
-    } else if (key === 'path' && value.startsWith('/')) {
-      path = value
+    } else if (key === 'path') {
+      path = value.startsWith('/') ? value : ''
     }
   }
-  return `${pair!.split('=', 1)[0]!.trim()}\0${domain}\0${path}\0${partitioned}`
+  return `${pair!.slice(0, pairEq).trim()}\0${domain}\0${path}\0${partitioned}`
 }
