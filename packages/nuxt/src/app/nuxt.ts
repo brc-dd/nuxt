@@ -565,7 +565,15 @@ export function callWithNuxt<T extends (...args: any[]) => any> (nuxt: NuxtApp |
   const nuxtAppCtx = getNuxtAppCtx(nuxt._id)
   if (import.meta.server) {
     unsetForeignInstance(nuxt as NuxtApp)
-    return nuxt.vueApp.runWithContext(() => nuxtAppCtx.callAsync(nuxt as NuxtApp, fn))
+    // `callAsync` does not unset the context when its callback throws synchronously
+    const call = (): ReturnType<T> | Promise<never> => {
+      try {
+        return fn()
+      } catch (error) {
+        return Promise.reject(error)
+      }
+    }
+    return nuxt.vueApp.runWithContext(() => nuxtAppCtx.callAsync(nuxt as NuxtApp, call))
   } else {
     // In client side we could assume nuxt app is singleton
     nuxtAppCtx.set(nuxt as NuxtApp)

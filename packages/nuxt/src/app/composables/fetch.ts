@@ -3,6 +3,7 @@ import type { AcceptedDeclaredMethod, AcceptedMethod, AnyServerRouteMethod, Decl
 import type { MaybeRef, MaybeRefOrGetter, Ref } from 'vue'
 import { computed, reactive, toValue } from 'vue'
 import { isPlainObject } from '@vue/shared'
+import { getNuxtAppCtx, tryUseNuxtApp } from '../nuxt'
 import { hashKey } from '../utils/hash'
 import type { AsyncData, AsyncDataOptions, AugmentedAsyncData, KeysOf, MultiWatchSources, PickFrom, _Transform } from './asyncData'
 import { useAsyncData } from './asyncData'
@@ -68,6 +69,9 @@ export interface UseFetchOptionsWithTransform<
 }
 
 const MAYBE_REF_OR_GETTER_OPTION_KEYS = ['method', 'baseURL', 'query', 'body', 'headers'] as const
+const INTERCEPTOR_KEYS = ['onRequest', 'onRequestError', 'onResponse', 'onResponseError'] as const
+
+type Interceptor = (context: unknown) => unknown
 
 function generateOptionSegments (opts: Record<string, any>) {
   const segments: Array<string | undefined | Record<string, string>> = [
@@ -746,13 +750,30 @@ export function _createUseFetch<
         _asyncDataOptions._keyTriggersExecute = false
       }
 
-      const asyncData = useAsyncData<_ResT, ErrorT, DataT, PickKeys, DefaultT>(key, (_, { signal }) => {
+      const asyncData = useAsyncData<_ResT, ErrorT, DataT, PickKeys, DefaultT>(key, (nuxtApp, { signal }) => {
         const _$fetch: TypedFetch = customFetch || (import.meta.server ? useRequestFetch() : $fetch)
 
         const resolvedOptions = { signal, ..._fetchOptions } as Record<string, unknown>
         for (const key of MAYBE_REF_OR_GETTER_OPTION_KEYS) {
           if (typeof resolvedOptions[key] === 'function') {
             resolvedOptions[key] = toValue(resolvedOptions[key] as () => unknown)
+          }
+        }
+
+        if (import.meta.server) {
+          // the first `onRequest` runs synchronously, when its caller may still use the context and can
+          // have a component instance, both of which `runWithContext` would replace
+          const bind = (interceptor: Interceptor): Interceptor => (context) => {
+            if (tryUseNuxtApp() !== nuxtApp) { return nuxtApp.runWithContext(() => interceptor(context)) }
+            return __NUXT_ASYNC_CONTEXT__
+              ? getNuxtAppCtx(nuxtApp._id).callAsync(nuxtApp, () => new Promise(resolve => resolve(interceptor(context))))
+              : interceptor(context)
+          }
+          for (const key of INTERCEPTOR_KEYS) {
+            const interceptors = resolvedOptions[key] as Interceptor | Interceptor[] | undefined
+            if (interceptors) {
+              resolvedOptions[key] = Array.isArray(interceptors) ? interceptors.map(bind) : bind(interceptors)
+            }
           }
         }
 

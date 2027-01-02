@@ -1458,6 +1458,37 @@ describe('preserves current instance', () => {
       })
     })
   })
+
+  describe.skipIf(!oncePerContext)('with a concurrent request whose middleware has resumed', () => {
+    async function read (reader: 'handler' | 'interceptors') {
+      const query = `id=${Math.random().toString(36).slice(2)}&reader=${reader}`
+      const [html] = await Promise.all([
+        $fetch<string>(`/instance/leftover-reader?${query}`, { headers: { 'x-user': 'reader' } }),
+        $fetch<string>(`/instance/leftover-middleware?${query}`, { headers: { 'x-user': 'other' } }),
+      ])
+      return parseData(html).script.state.$susers
+    }
+
+    it('should not expose its nuxt app after an await', async () => {
+      expect(await read('handler')).toEqual([asyncContext ? 'reader' : null])
+    })
+
+    it('should run `useFetch` interceptors in the nuxt app that called it', async () => {
+      expect(await read('interceptors')).toEqual(Array.from({ length: 6 }, () => 'reader'))
+    })
+  })
+
+  it('should bind async `useFetch` interceptors to the nuxt app with async context', async () => {
+    const html = await $fetch<string>('/instance/async-interceptor', { headers: { 'x-user': 'reader' } })
+    const { state } = parseData(html).script
+    expect(state['$sinterceptor-user']).toBe(asyncContext ? 'reader' : null)
+    expect(state['$sinterceptor-injected']).toBe('provided')
+  })
+
+  it('should keep the nuxt context after calling `useFetch` with an interceptor in middleware', async () => {
+    const html = await $fetch<string>('/instance/fetch-in-middleware', { headers: { 'x-user': 'reader' } })
+    expect(html).toContain('<p>reader reader</p>')
+  })
 })
 
 describe.skipIf(!oncePerEnv)('errors', () => {
