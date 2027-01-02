@@ -1,3 +1,5 @@
+import { appendVary } from './error.ts'
+
 /**
  * `policy` with the directives of `previous` that do not restrict what a page loads, such as
  * `frame-ancestors`, as further policies: browsers enforce every policy in a list.
@@ -31,4 +33,92 @@ export function mergeHeaders (base: Headers, overlay: Headers): Headers {
     }
   }
   return base
+}
+
+/** Where `nuxt/server` holds the sessions of an event, which the page render is given too. */
+export const SESSIONS: unique symbol = Symbol.for('nuxt:sessions') as never
+
+/**
+ * Let the `response` a handler returns keep what a session on the event would override: its
+ * `cache-control`, unless the event has `no-store`, and the sessions it signs out of.
+ *
+ * @internal
+ */
+export function keepResponseHeaders (event: { res: { headers: Headers, errHeaders?: Headers }, [SESSIONS]?: unknown, context?: object }, response: unknown): void {
+  const sessions = ((event[SESSIONS] ?? (event.context as { [SESSIONS]?: unknown } | undefined)?.[SESSIONS]) as { entries: Map<string, unknown> } | undefined)?.entries
+  const own = (response as { headers?: unknown } | undefined)?.headers
+  if (!sessions?.size || !(own instanceof Headers)) { return }
+  const { headers, errHeaders = headers } = event.res
+  if (own.has('cache-control') && !/(?:^|,)\s*no-store(?=$|[=\s,])/i.test(headers.get('cache-control') || '')) {
+    headers.delete('cache-control')
+  }
+  const nameOf = (cookie: string) => cookie.split('=', 1)[0]!.trim()
+  const replaced = own.getSetCookie()
+    .map(nameOf)
+    .filter(name => sessions.has(name) || sessions.has(`${name};cached`))
+  for (const staged of replaced.length ? new Set([headers, errHeaders]) : []) {
+    const kept = staged.getSetCookie().filter(cookie => !replaced.includes(nameOf(cookie)))
+    staged.delete('set-cookie')
+    for (const cookie of kept) { staged.append('set-cookie', cookie) }
+  }
+}
+
+/**
+ * Clone `response` if its headers are immutable (such as from `fetch()` or `Response.redirect()`).
+ *
+ * @internal
+ */
+export function mutableResponse (response: Response): Response {
+  if (response.status < 200 || response.status > 599) { return response }
+  try {
+    response.headers.delete('x-nuxt-mutable')
+    return response
+  } catch {
+    return new Response(response.body, {
+      status: response.status,
+      statusText: response.statusText,
+      headers: new Headers(response.headers),
+    })
+  }
+}
+
+/**
+ * Keep the response private when its request used a session, whatever has set its `cache-control`.
+ *
+ * @internal
+ */
+export function finishSessionResponse (event: object, response: Response): Response {
+  if (!usesSession(event) || response.status < 200 || response.status > 599) { return response }
+  const mutable = mutableResponse(response)
+  keepSessionPrivate(mutable.headers, mutable.status)
+  return mutable
+}
+
+/** @internal */
+export function usesSession (event: object): boolean {
+  const target = event as { [SESSIONS]?: { used?: boolean }, context?: { [SESSIONS]?: { used?: boolean } } }
+  return !!(target[SESSIONS]?.used || target.context?.[SESSIONS]?.used)
+}
+
+/**
+ * Keep a shared cache from storing a response that used a session.
+ *
+ * @internal
+ */
+export function keepSessionPrivate (headers: Headers, status?: number): void {
+  appendVary(headers, 'cookie')
+  headers.set('cache-control', privateCacheControl(headers.get('cache-control') || '', status))
+}
+
+/**
+ * The `cache-control` value without what lets a shared cache store the response.
+ *
+ * @internal
+ */
+export function privateCacheControl (value = '', status = 200): string {
+  // a quoted value can have commas in it
+  const directives = value.includes('"') ? ['no-store'] : value.split(',').map(directive => directive.trim())
+  const kept = directives.filter(directive => directive && !/^(?:public|private|s-maxage)(?=$|[=\s])/i.test(directive))
+  // a browser may keep an error, such as a `410`, for as long as it likes
+  return ['private', ...(status < 400 || kept.length ? kept : ['no-cache'])].join(', ')
 }

@@ -734,10 +734,10 @@ describe('session data', () => {
     await updateSession(e, forever, { user: 'daniel' })
     expect((await getSession(event(sessionCookie(e)), forever)).data).toEqual({ user: 'daniel' })
 
-    for (const maxAge of [0.29, 1.0005, 59.9999]) {
+    for (const maxAge of [0.29, 1.0005, 59.9999, Number.POSITIVE_INFINITY]) {
       const fractional = event()
-      await updateSession(fractional, { ...config, maxAge, cookie: { maxAge: 60 } }, { user: 'daniel' })
-      expect((await getSession(event(sessionCookie(fractional)), { ...config, maxAge, cookie: { maxAge: 60 } })).data).toEqual({ user: 'daniel' })
+      await updateSession(fractional, { ...config, maxAge }, { user: 'daniel' })
+      expect((await getSession(event(sessionCookie(fractional)), { ...config, maxAge })).data).toEqual({ user: 'daniel' })
     }
   })
 
@@ -968,5 +968,109 @@ describe('without a `password`', () => {
     // the failed load must not be cached on the event
     runtimeConfig.appSecret = 'a'.repeat(32)
     await expect(getSession(incoming)).resolves.toMatchObject({ data: { user: 'daniel' } })
+  })
+})
+
+describe('the `vary` and `cache-control` headers', () => {
+  it('includes `cookie` for a response that read a session without duplicating existing entries', async () => {
+    const first = event()
+    await updateSession(first, config, { user: 'daniel' })
+    const e = event(sessionCookie(first))
+    e.res.headers.set('vary', 'accept-language')
+    await getSession(e, config)
+    await updateSession(e, config, { visits: 1 })
+    expect(e.res.headers.get('vary')).toBe('accept-language, cookie')
+
+    const already = event(sessionCookie(first))
+    already.res.headers.set('vary', 'Accept-Encoding, Cookie')
+    await getSession(already, config)
+    expect(already.res.headers.get('vary')).toBe('accept-encoding, cookie')
+
+    const similar = event(sessionCookie(first))
+    similar.res.headers.set('vary', 'x-cookie-consent')
+    await getSession(similar, config)
+    expect(similar.res.headers.get('vary')).toBe('x-cookie-consent, cookie')
+
+    const star = event(sessionCookie(first))
+    star.res.headers.set('vary', '*')
+    await getSession(star, config)
+    expect(star.res.headers.get('vary')).toBe('*')
+  })
+
+  it('sets `Vary: cookie` on `res.errHeaders` and keeps responses private', async () => {
+    const e = event()
+    const errHeaders = new Headers()
+    ;(e.res as { errHeaders?: Headers }).errHeaders = errHeaders
+
+    await clearSession(e, config)
+    expect(e.res.headers.get('vary')).toBe('cookie')
+    expect(e.res.headers.get('cache-control')).toBe('private')
+    expect(errHeaders.get('vary')).toBe('cookie')
+  })
+
+  it('keeps shared caches from storing a response that uses a session', async () => {
+    const e = event()
+    await getSession(e, config)
+    expect(e.res.headers.get('cache-control')).toBe('private')
+
+    const noStore = event()
+    noStore.res.headers.set('cache-control', 'no-store')
+    await getSession(noStore, config)
+    expect(noStore.res.headers.get('cache-control')).toBe('private, no-store')
+
+    const pub = event()
+    pub.res.headers.set('cache-control', 'public, max-age=60')
+    await getSession(pub, config)
+    expect(pub.res.headers.get('cache-control')).toBe('private, max-age=60')
+  })
+
+  it('keeps the sessions of two events for the same request apart', async () => {
+    const first = event()
+    await updateSession(first, config, { user: 'daniel' })
+
+    for (const request of [event(sessionCookie(first)), event()]) {
+      // read without an effect on the response
+      await getSession({ req: request.req, res: { headers: new Headers() } }, config)
+      await getSession(request, config)
+      expect(request.res.headers.get('cache-control')).toBe('private')
+      expect(request.res.headers.get('vary')).toBe('cookie')
+      expect(request.res.headers.getSetCookie()).toHaveLength(request.req.headers.has('cookie') ? 0 : 1)
+    }
+  })
+
+  it('keeps a `useSession` manager working when the request is replaced, with or without its cookie', async () => {
+    const first = event()
+    await updateSession(first, config, { user: 'daniel' })
+    const cookie = sessionCookie(first)
+
+    const stripped = event(cookie)
+    const strippedSession = await useSession(stripped, config)
+    ;(stripped as { req: Request }).req = new Request('https://nuxt.com/')
+    expect((await getSession(stripped, config)).data).toEqual({})
+    await strippedSession.update({ theme: 'dark' })
+    expect(strippedSession.data).toEqual({ user: 'daniel', theme: 'dark' })
+
+    const keyed = event(cookie)
+    const keyedSession = await useSession(keyed, config)
+    ;(keyed as { req: Request }).req = new Request('https://nuxt.com/', { headers: { cookie } })
+    await clearSession(keyed, config)
+    expect(keyedSession.data).toEqual({})
+    await keyedSession.update({ user: 'bob' })
+    expect(keyedSession.data).toEqual({ user: 'bob' })
+
+    const forward = event(cookie)
+    const forwardSession = await useSession(forward, config)
+    ;(forward as { req: Request }).req = new Request('https://nuxt.com/', { headers: { cookie } })
+    expect((await getSession(forward, config)).data).toEqual({ user: 'daniel' })
+    await forwardSession.clear()
+    expect((await getSession(forward, config)).data).toEqual({})
+
+    // mutating `event.context.cache` after `useSession` (as Nitro v2 cached routes do) keeps the manager on its own session
+    const mutated = event()
+    const mutatedSession = await useSession(mutated, config)
+    await mutatedSession.update({ step: 1 })
+    ;(mutated as { context: Record<string, unknown> }).context.cache = { options: { maxAge: 60 } }
+    await mutatedSession.update({ step: 2 })
+    expect(mutatedSession.data).toEqual({ step: 2 })
   })
 })

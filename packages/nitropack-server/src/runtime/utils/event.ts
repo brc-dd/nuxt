@@ -1,6 +1,8 @@
 import { createError, getRequestHost, getRequestProtocol, getRequestURL, readRawBody } from 'h3'
 import type { H3Event } from 'h3'
 import { decodePath } from 'ufo'
+import { appendVary } from 'nuxt/internal/renderer/error'
+import { SESSIONS, keepSessionPrivate, usesSession } from 'nuxt/internal/renderer/headers'
 import type { RendererEvent } from 'nuxt/internal/renderer/runtime'
 import type { NuxtRequestContext, RequestEvent } from 'nuxt/schema'
 
@@ -46,44 +48,74 @@ function encodeVueRouterPath (path: string): string {
  * Backed by the node response rather than a copy of it, so a header the app sets through
  * h3 and a header the renderer sets are the same header, and both are sent.
  */
-class NodeResponseHeaders {
+export class NodeResponseHeaders {
   private res: H3Event['node']['res']
 
   constructor (res: H3Event['node']['res']) {
     this.res = res
   }
 
+  private matchingKeys (name: string): string[] {
+    const lower = name.toLowerCase()
+    const names = this.res.getHeaderNames?.()
+    if (names) {
+      const matched = names.filter(key => key.toLowerCase() === lower)
+      if (matched.length) { return matched }
+    }
+    return this.res.getHeader(lower) !== undefined ? [lower] : []
+  }
+
   get (name: string): string | null {
-    const value = this.res.getHeader(name)
-    if (value === undefined) { return null }
-    return Array.isArray(value) ? value.join(', ') : String(value)
+    const values: string[] = []
+    for (const key of this.matchingKeys(name)) {
+      const value = this.res.getHeader(key)
+      if (value !== undefined) {
+        values.push(Array.isArray(value) ? value.join(', ') : String(value))
+      }
+    }
+    return values.length ? values.join(', ') : null
   }
 
   has (name: string): boolean {
-    return this.res.hasHeader(name)
+    return this.matchingKeys(name).length > 0
   }
 
   set (name: string, value: string): void {
-    this.res.setHeader(name, value)
+    const lower = name.toLowerCase()
+    for (const key of this.matchingKeys(lower)) {
+      if (key !== lower) { this.res.removeHeader(key) }
+    }
+    this.res.setHeader(lower, value)
   }
 
   append (name: string, value: string): void {
-    const existing = this.res.getHeader(name)
-    if (existing === undefined) {
-      this.res.setHeader(name, value)
-      return
+    const lower = name.toLowerCase()
+    const existing: string[] = []
+    for (const key of this.matchingKeys(lower)) {
+      const current = this.res.getHeader(key)
+      if (current !== undefined) {
+        if (Array.isArray(current)) { existing.push(...current.map(String)) } else { existing.push(String(current)) }
+      }
+      if (key !== lower) { this.res.removeHeader(key) }
     }
-    this.res.setHeader(name, Array.isArray(existing) ? [...existing, value] : [String(existing), value])
+    this.res.setHeader(lower, existing.length ? [...existing, value] : value)
   }
 
   delete (name: string): void {
-    this.res.removeHeader(name)
+    for (const key of this.matchingKeys(name)) {
+      this.res.removeHeader(key)
+    }
   }
 
   getSetCookie (): string[] {
-    const value = this.res.getHeader('set-cookie')
-    if (value === undefined) { return [] }
-    return Array.isArray(value) ? value.map(String) : [String(value)]
+    const cookies: string[] = []
+    for (const key of this.matchingKeys('set-cookie')) {
+      const value = this.res.getHeader(key)
+      if (value !== undefined) {
+        if (Array.isArray(value)) { cookies.push(...value.map(String)) } else { cookies.push(String(value)) }
+      }
+    }
+    return cookies
   }
 
   * entries (): IterableIterator<[string, string]> {
@@ -174,12 +206,14 @@ function markStreamed (req: H3Event['node']['req'], state: RequestBodyState): vo
   }
 }
 
+const webRequests = new WeakMap<H3Event, Request>()
+
 /**
  * The request in the web-standard shape, with whole-body reads served from the bytes h3 v1
  * caches on the node request and raw `body` streams passed through unbuffered when read first.
  */
 function toWebRequest (event: H3Event): Request {
-  const existing = event.web?.request
+  const existing = event.web?.request ?? webRequests.get(event)
   if (existing) {
     return existing
   }
@@ -192,6 +226,7 @@ function toWebRequest (event: H3Event): Request {
     if (ip) {
       Object.defineProperty(request, 'ip', { value: ip })
     }
+    webRequests.set(event, request)
     return request
   }
 
@@ -251,6 +286,7 @@ function toWebRequest (event: H3Event): Request {
     },
   })
 
+  webRequests.set(event, buffered)
   return buffered
 }
 
@@ -326,6 +362,35 @@ function toOneShotStream (event: H3Event, req: H3Event['node']['req'] & Record<P
   }, { highWaterMark: 0 })
 }
 
+const incomingResponses = new WeakMap<object, H3Event['node']['res']>()
+
+/** Remember the incoming response before `defineCachedEventHandler` replaces `event.node.res` with a fresh proxy. */
+export function registerIncomingResponse (event: H3Event): void {
+  if (event.context && event.node?.res) {
+    incomingResponses.set(event.context, event.node.res)
+  }
+}
+
+/**
+ * Mark a cached handler's `resProxy` private when middleware already used a session, preserving
+ * `no-store` and `vary` from the incoming response so copying proxy headers back cannot clobber them.
+ */
+export function markCachedSession (event: H3Event, status?: number): void {
+  if (!event.context.cache || !usesSession(event)) { return }
+  const headers = new NodeResponseHeaders(event.node.res) as unknown as Headers
+  const incoming = incomingResponses.get(event.context)
+  if (incoming && incoming !== event.node.res) {
+    const outer = new NodeResponseHeaders(incoming)
+    const outerCacheControl = outer.get('cache-control')
+    if (outerCacheControl && (!headers.has('cache-control') || (/(?:^|,)\s*no-store(?=$|[=\s,])/i.test(outerCacheControl) && !/(?:^|,)\s*no-store(?=$|[=\s,])/i.test(headers.get('cache-control') || '')))) {
+      headers.set('cache-control', outerCacheControl)
+    }
+    const outerVary = outer.get('vary')
+    if (outerVary) { appendVary(headers, outerVary) }
+  }
+  keepSessionPrivate(headers, status)
+}
+
 export const PORTABLE_EVENT = '~portable'
 
 const portableEvents = new WeakMap<H3Event, RequestEvent>()
@@ -346,6 +411,8 @@ export interface EventViewOptions {
  * built on first access.
  */
 export function toPortableEvent (event: H3Event, options: EventViewOptions = {}): RequestEvent {
+  // a handler passes the event it was given to another handler
+  if ((event as { [PORTABLE_EVENT]?: boolean })[PORTABLE_EVENT]) { return event as unknown as RequestEvent }
   const cached = portableEvents.get(event)
   if (cached) { return cached }
 
@@ -354,6 +421,9 @@ export function toPortableEvent (event: H3Event, options: EventViewOptions = {})
     get (target, property) {
       if (property === PORTABLE_EVENT) {
         return true
+      }
+      if (property === SESSIONS) {
+        return (target.context as { [SESSIONS]?: unknown })[SESSIONS]
       }
       return WEB_PROPERTIES.has(property as string)
         ? (web ??= toWebView(event, options))[property as keyof RendererEvent]
@@ -364,9 +434,16 @@ export function toPortableEvent (event: H3Event, options: EventViewOptions = {})
         (web ??= toWebView(event, options)).url = value
         return true
       }
+      if (property === SESSIONS) {
+        ;(target.context as { [SESSIONS]?: unknown })[SESSIONS] = value
+        return true
+      }
       return Reflect.set(target, property, value, target)
     },
     has (target, property) {
+      if (property === SESSIONS) {
+        return SESSIONS in target.context
+      }
       return WEB_PROPERTIES.has(property as string) || Reflect.has(target, property)
     },
   }) as unknown as RequestEvent
@@ -403,6 +480,11 @@ export function toRequestEvent (event: H3Event, options: Pick<EventViewOptions, 
 
   const fetched = getFetchedRequestContext(event)
   if (fetched?.['~rendering-error']) {
+    const shared = (fetched as { [SESSIONS]?: { request?: unknown } })[SESSIONS]
+    if (shared) {
+      shared.request = requestEvent.req
+      ;(event.context as { [SESSIONS]?: unknown })[SESSIONS] = shared
+    }
     event.context.nuxt = {
       '~rendering-error': true,
       ...fetched['~error-cause'] !== undefined && { '~error-cause': fetched['~error-cause'] },

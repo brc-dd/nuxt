@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { createError } from 'nuxt/server'
+import { clearSession, createError, getSession, updateSession } from 'nuxt/server'
 import { rethrowWithResponseHeaders } from 'nuxt/internal/renderer/app'
 import { SSR_ERROR_PARAM, decodeSSRError } from 'nuxt/internal/renderer/error'
 
@@ -204,5 +204,41 @@ describe('error response for a JSON client', () => {
     } finally {
       consoleError.mockRestore()
     }
+  })
+
+  it('keeps session responses private over `error.headers` and `headers` route rules, and shares the session with `error.vue`', async () => {
+    const config = { password: 'x'.repeat(32) }
+    const signedIn = { req: new Request('http://localhost/'), res: { headers: new Headers() } }
+    await updateSession(signedIn, config, { user: 'daniel' })
+    const cookie = signedIn.res.headers.getSetCookie()[0]!.split(';')[0]!
+
+    const seen: unknown[] = []
+    const response = await createFetchHandler({
+      async fetch (event) {
+        if (event.url.pathname === '/__nuxt_error') {
+          seen.push((await getSession(event, config)).data)
+          return new Response('error', { headers: { 'content-type': 'text/html' } })
+        }
+        seen.push((await getSession(event, config)).data)
+        await clearSession(event, config)
+        throw createError({ status: 404, headers: { 'cache-control': 'public, max-age=60' } })
+      },
+    }, () => ({ headers: { 'cache-control': 'public, max-age=120' } }))(new Request('http://localhost/account', { headers: { cookie } }))
+    expect(seen).toEqual([{ user: 'daniel' }, {}])
+    expect(response.headers.get('cache-control')).toBe('private, max-age=120')
+    expect(response.headers.get('vary')).toContain('cookie')
+
+    // when only `error.vue` uses a session, the error page still stays private
+    const errorOnly = await createFetchHandler({
+      async fetch (event) {
+        if (event.url.pathname === '/__nuxt_error') {
+          await getSession(event, config)
+          return new Response('error', { headers: { 'content-type': 'text/html' } })
+        }
+        throw createError({ status: 410, headers: { 'cache-control': 'public, max-age=60' } })
+      },
+    }, () => ({}))(new Request('http://localhost/account'))
+    expect(errorOnly.headers.get('cache-control')).toBe('private, max-age=60')
+    expect(errorOnly.headers.get('vary')).toContain('cookie')
   })
 })

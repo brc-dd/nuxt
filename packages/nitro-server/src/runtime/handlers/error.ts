@@ -8,11 +8,11 @@ import type { SerializedErrorCause } from '#app/types'
 import { serverFetch } from 'nitro'
 
 import { appendVary, isJsonRequest } from 'nuxt/internal/renderer/error'
-import { keepDocumentDirectives } from 'nuxt/internal/renderer/headers'
+import { SESSIONS, keepDocumentDirectives, usesSession } from 'nuxt/internal/renderer/headers'
 import { NUXT_ERROR_SIGNATURE, errorPageQuery, toJSONErrorBody } from '#internal/nuxt/host'
 import type { SSRErrorInput } from '../host/nuxt4'
 import { NUXT_INLINE_ERROR_RENDERING } from 'nuxt/internal/renderer-config'
-import { withBaseURL } from '../utils/base'
+import { removeCookies, withBaseURL } from '../utils/base'
 import { applyPrerenderHints } from '../utils/prerender'
 import { arrivalRequest } from '../utils/arrival-request'
 import { errorCacheControl, ruleCacheControl } from '../utils/cache-control'
@@ -20,8 +20,10 @@ import { legacyCompat, legacyResponseHeaders, toLegacyError } from '#nuxt-compat
 
 export default <NitroErrorHandler> async function errorhandler (error, event, options) {
   const response = await renderError(error, event, options)
+  const current = response.headers.get('cache-control')
+  const own = usesSession(event) ? current?.replace(/^private(?:, |$)/, '') || undefined : current ?? undefined
   // a cacheable `cache-control`, such as that of a route rule or a public asset directory, is for what it serves
-  response.headers.set('cache-control', new Headers(error.headers).get('cache-control') || errorCacheControl(response.headers.get('cache-control') ?? ruleCacheControl(event as H3Event)))
+  response.headers.set('cache-control', new Headers(error.unhandled ? undefined : error.headers).get('cache-control') || errorCacheControl(own ?? ruleCacheControl(event as H3Event)))
   return response
 }
 
@@ -64,27 +66,33 @@ async function renderError (...[_error, event, { defaultHandler }]: Parameters<N
 
   // return Nitro response + our headers for redirects and JSON responses
   const status = error.status || 500
-  const headers = new Headers(error.headers)
-  const setCookies = new Set(headers.getSetCookie())
+  const headers = new Headers()
+  const setCookies = new Set<string>()
+  if ('res' in event) {
+    mergeHeaders(headers, (event as H3Event).res.headers, setCookies)
+  }
   const responseHeaders = (event as H3Event).context.nuxt?.['~response-headers']
   if (responseHeaders) {
     mergeHeaders(headers, responseHeaders, setCookies)
   }
+  const errorHeaders = new Headers(error.unhandled ? undefined : error.headers)
+  const errorHeaderKeys = [...errorHeaders.keys()].filter(name => name !== 'vary' && name !== 'set-cookie')
+  removeCookies(headers, errorHeaders)
+  setCookies.clear()
+  for (const cookie of headers.getSetCookie()) { setCookies.add(cookie) }
+  mergeHeaders(headers, errorHeaders, setCookies)
   if (!NUXT_INLINE_ERROR_RENDERING) {
     appendVary(headers, 'accept, sec-fetch-mode')
   }
   if (import.meta.prerender && 'context' in event) {
     applyPrerenderHints(event as H3Event, headers)
   }
+  const arrival = arrivalRequest(event as H3Event)
   // with inline error rendering, page errors never reach this handler
-  if (NUXT_INLINE_ERROR_RENDERING || isJsonRequest(arrivalRequest(event as H3Event), new FastURL(event.req.url).pathname) || (status === 404 && defaultRes.status === 302)) {
-    const headerEntries = [
-      new Headers(defaultRes.headers),
-      ...('res' in event ? [(event.res as Response).headers.entries()] : []),
-    ]
-    for (const entries of headerEntries) {
-      mergeHeaders(headers, entries, setCookies)
-    }
+  if (NUXT_INLINE_ERROR_RENDERING || isJsonRequest(arrival, new FastURL(event.req.url).pathname) || (status === 404 && defaultRes.status === 302)) {
+    const defaultHeaders = new Headers(defaultRes.headers)
+    removeCookies(defaultHeaders, errorHeaders)
+    mergeHeaders(headers, defaultHeaders, setCookies, new Set(errorHeaderKeys))
     if (legacyResponseHeaders) {
       for (const [name, value] of LEGACY_ERROR_HEADERS) {
         headers.set(name, value)
@@ -114,7 +122,9 @@ async function renderError (...[_error, event, { defaultHandler }]: Parameters<N
 
   // Merge defaultRes headers, skipping content-type (would be application/json)
   // and content-security-policy (would disable JS execution in the error page)
-  mergeHeaders(headers, new Headers(defaultRes.headers), setCookies, IGNORED_ERROR_HEADERS)
+  const defaultHeaders = new Headers(defaultRes.headers)
+  removeCookies(defaultHeaders, errorHeaders)
+  mergeHeaders(headers, defaultHeaders, setCookies, new Set([...IGNORED_ERROR_HEADERS, ...errorHeaderKeys]))
   if (legacyResponseHeaders) {
     mergeHeaders(headers, LEGACY_ERROR_HEADERS, setCookies, IGNORED_ERROR_HEADERS)
   }
@@ -127,20 +137,23 @@ async function renderError (...[_error, event, { defaultHandler }]: Parameters<N
   }
 
   // HTML response (via SSR)
+  const outerSessions = ((event as { [SESSIONS]?: { entries: Map<string, unknown>, used?: boolean } })[SESSIONS] ??= { request: arrival, entries: new Map() } as never)
+  const errorSessions = { entries: outerSessions.entries, used: outerSessions.used }
+  const errorContext = {
+    '~internal': true,
+    '~rendering-error': true,
+    ...(errorCause !== undefined && { '~error-cause': errorCause }),
+  }
+  Object.defineProperty(errorContext, SESSIONS, { value: errorSessions })
   const res = !isRenderingError && await serverFetch(
     withQuery(withBaseURL('/__nuxt_error'), errorPageQuery(errorObject, errorCause)),
     {
-      headers: event.req.headers,
+      headers: arrival.headers,
       redirect: 'manual',
     },
-    {
-      nuxt: {
-        '~internal': true,
-        '~rendering-error': true,
-        ...(errorCause !== undefined && { '~error-cause': errorCause }),
-      },
-    },
+    { nuxt: errorContext },
   ).catch(() => null)
+  if (errorSessions.used) { outerSessions.used = true }
 
   // Fallback to static rendered error page
   if (!res) {
@@ -185,14 +198,21 @@ async function renderError (...[_error, event, { defaultHandler }]: Parameters<N
     }
   }
 
-  mergeHeaders(headers, res.headers, setCookies, IGNORED_PAGE_HEADERS)
-  if ('res' in event) {
-    mergeHeaders(headers, (event as H3Event).res.headers, setCookies)
+  const previousCsp = new Map(
+    ['content-security-policy', 'content-security-policy-report-only'].map(name => [name, headers.get(name)] as const),
+  )
+  const hadNoStore = /(?:^|,)\s*no-store(?=$|[=\s,])/i.test(headers.get('cache-control') || '')
+  // drop earlier staged cookies for the same scope so the error page's writes win
+  removeCookies(headers, res.headers)
+  const mergedCookies = new Set(headers.getSetCookie())
+  mergeHeaders(headers, res.headers, mergedCookies, IGNORED_PAGE_HEADERS)
+  if (hadNoStore && !/(?:^|,)\s*no-store(?=$|[=\s,])/i.test(headers.get('cache-control') || '')) {
+    headers.set('cache-control', 'no-store')
   }
   // the scripts of the page have the nonce or hashes of its own policy
-  for (const name of ['content-security-policy', 'content-security-policy-report-only']) {
+  for (const [name, previous] of previousCsp) {
     const policy = res.headers.get(name)
-    if (policy) { headers.set(name, keepDocumentDirectives(policy, headers.get(name))) }
+    if (policy) { headers.set(name, keepDocumentDirectives(policy, previous)) }
   }
 
   return new Response(html, {

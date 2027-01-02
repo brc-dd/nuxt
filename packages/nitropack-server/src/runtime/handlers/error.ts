@@ -9,13 +9,13 @@ import type { SerializedErrorCause } from '#app/types'
 import { useNitroApp, useRuntimeConfig } from 'nitropack/runtime'
 import { NUXT_INLINE_ERROR_RENDERING } from 'nuxt/internal/renderer-config'
 import { SSR_ERROR_PARAM, encodeSSRError } from 'nuxt/internal/renderer/error'
-import { keepDocumentDirectives } from 'nuxt/internal/renderer/headers'
+import { SESSIONS, keepDocumentDirectives, keepSessionPrivate, usesSession } from 'nuxt/internal/renderer/headers'
 import type { SSRErrorInput } from 'nuxt/internal/renderer/error'
 import { getServedBaseURL } from '../utils/base-url'
 import { isJsonRequest } from '../utils/error'
-import { getFetchedRequestContext } from '../utils/event'
+import { NodeResponseHeaders, getFetchedRequestContext } from '../utils/event'
 import { applyPrerenderHints } from '../utils/prerender'
-import { errorCacheControl, ruleCacheControl, setErrorCacheControl } from '../utils/cache-control'
+import { errorCacheControl, ownCacheControl, ruleCacheControl, setErrorCacheControl } from '../utils/cache-control'
 
 export default <NitroErrorHandler> async function errorhandler (error, event, { defaultHandler }) {
   if (event.handled) {
@@ -61,7 +61,7 @@ export default <NitroErrorHandler> async function errorhandler (error, event, { 
       appendVary(event, 'accept, sec-fetch-mode')
     }
     setResponseStatus(event, status, statusText)
-    return send(event, typeof body === 'string' ? body : JSON.stringify(toJSONErrorBody(error, body, status, statusText), null, 2))
+    return sendError(event, typeof body === 'string' ? body : JSON.stringify(toJSONErrorBody(error, body, status, statusText), null, 2))
   }
 
   // invoke default Nitro error handler (which will log appropriately if required)
@@ -79,7 +79,7 @@ export default <NitroErrorHandler> async function errorhandler (error, event, { 
     setResponseHeaders(event, defaultRes.headers)
     appendVary(event, 'accept, sec-fetch-mode')
     setResponseStatus(event, defaultRes.status, defaultRes.statusText)
-    return send(event, JSON.stringify(defaultRes.body, null, 2))
+    return sendError(event, JSON.stringify(defaultRes.body, null, 2))
   }
 
   if (import.meta.dev && typeof defaultRes.body !== 'string' && Array.isArray(defaultRes.body.stack)) {
@@ -110,7 +110,7 @@ export default <NitroErrorHandler> async function errorhandler (error, event, { 
 
   setResponseHeaders(event, defaultRes.headers)
   setErrorHeaders(event, error)
-  const sentCacheControl = getResponseHeader(event, 'cache-control') ?? ruleCacheControl(event)
+  const sentCacheControl = ownCacheControl(event) ?? ruleCacheControl(event)
   setErrorCacheControl(event, error)
   appendVary(event, 'accept, sec-fetch-mode')
 
@@ -119,6 +119,15 @@ export default <NitroErrorHandler> async function errorhandler (error, event, { 
   }
 
   // HTML response (via SSR)
+  const outerSessions: { entries: Map<string, unknown>, used?: boolean } = ((event.context as { [SESSIONS]?: { entries: Map<string, unknown>, used?: boolean } })[SESSIONS]
+    ??= (event as { [SESSIONS]?: { entries: Map<string, unknown>, used?: boolean } })[SESSIONS]
+    ?? { entries: new Map() })
+  const errorSessions = { entries: outerSessions.entries, used: outerSessions.used }
+  const errorContext: NuxtRequestContext = {
+    '~rendering-error': true,
+    ...(errorCause !== undefined && { '~error-cause': errorCause }),
+  }
+  Object.defineProperty(errorContext, SESSIONS, { value: errorSessions })
   const res = isRenderingError
     ? null
     : await useNitroApp().localFetch(
@@ -126,14 +135,10 @@ export default <NitroErrorHandler> async function errorhandler (error, event, { 
         {
           headers: event.headers,
           redirect: 'manual',
-          context: {
-            nuxt: {
-              '~rendering-error': true,
-              ...(errorCause !== undefined && { '~error-cause': errorCause }),
-            } satisfies NuxtRequestContext,
-          },
+          context: { nuxt: errorContext },
         },
       ).catch(() => null)
+  if (errorSessions.used) { outerSessions.used = true }
 
   if (event.handled) { return }
 
@@ -146,7 +151,7 @@ export default <NitroErrorHandler> async function errorhandler (error, event, { 
     } else if (import.meta.dev && devError) {
       const body = await devError.page().catch(() => undefined)
       if (body) {
-        return send(event, body)
+        return sendError(event, body)
       }
     }
 
@@ -155,17 +160,23 @@ export default <NitroErrorHandler> async function errorhandler (error, event, { 
       // TODO: Support `message` in template
       (errorObject as any).description = errorObject.message
     }
-    return send(event, template(errorObject))
+    return sendError(event, template(errorObject))
   }
 
   let html = await res.text()
+  dropReplacedCookies(event, res.headers.getSetCookie())
   for (const [header, value] of res.headers.entries()) {
     if (header === ERROR_PAGE_HEADER) { continue }
     // the error page's `cache-control` applies when neither the response nor its route rule has one
     if (header === 'cache-control') {
       if (sentCacheControl === undefined) {
-        setResponseHeader(event, header, errorCacheControl(value))
+        const own = usesSession(event) ? value.replace(/^private(?:, |$)/, '') : value
+        setResponseHeader(event, header, errorCacheControl(own || undefined))
       }
+      continue
+    }
+    if (header === 'vary') {
+      appendVary(event, value)
       continue
     }
     // the error render's own prerender hints add to the ones already on this response
@@ -188,7 +199,7 @@ export default <NitroErrorHandler> async function errorhandler (error, event, { 
     }
   }
 
-  return send(event, html)
+  return sendError(event, html)
 }
 
 /** The stacks of an error and its causes as raised, before Nitro rewrites them. */
@@ -227,15 +238,37 @@ function toJSONErrorBody (error: { message: string, data?: unknown, unhandled?: 
   }
 }
 
+/** Send `body`, which only the visitor may keep when the request used a session. */
+function sendError (event: H3Event, body: string): Promise<void> {
+  if (usesSession(event)) { keepSessionPrivate(new NodeResponseHeaders(event.node.res) as unknown as Headers, event.node.res.statusCode) }
+  return send(event, body)
+}
+
 /** Send the headers of an error the app raised. */
 function setErrorHeaders (event: H3Event, error: { headers?: unknown, unhandled?: boolean }): void {
   if (error.unhandled || !error.headers) { return }
-  for (const [name, value] of new Headers(error.headers as HeadersInit)) {
+  const headers = new Headers(error.headers as HeadersInit)
+  dropReplacedCookies(event, headers.getSetCookie())
+  for (const [name, value] of headers) {
     if (name === 'set-cookie') {
       appendResponseHeader(event, name, value)
     } else {
       setResponseHeader(event, name, value)
     }
+  }
+}
+
+/** Drop earlier staged cookies for the same scope so newer cookies win without sending stale ones. */
+function dropReplacedCookies (event: H3Event, incoming: string[]): void {
+  if (!incoming.length) { return }
+  const replaced = new Set(incoming.map(cookieKey))
+  const existing = event.node.res.getHeader('set-cookie')
+  const kept = (Array.isArray(existing) ? existing.map(String) : existing === undefined ? [] : [String(existing)])
+    .filter(cookie => !replaced.has(cookieKey(cookie)))
+  if (kept.length) {
+    event.node.res.setHeader('set-cookie', kept)
+  } else {
+    event.node.res.removeHeader('set-cookie')
   }
 }
 
@@ -275,4 +308,26 @@ function appendVary (event: H3Event, value: string): void {
 function parseVary (value: number | string | string[] | undefined): string[] {
   const tokens = Array.isArray(value) ? value : typeof value === 'string' ? value.split(',') : []
   return tokens.map(token => token.trim().toLowerCase()).filter(Boolean)
+}
+
+function cookieKey (cookie: string): string {
+  const [pair, ...attrs] = cookie.split(';')
+  let domain = ''
+  let path = ''
+  let partitioned = ''
+  for (const attr of attrs) {
+    const eq = attr.indexOf('=')
+    if (eq === -1) {
+      if (attr.trim().toLowerCase() === 'partitioned') { partitioned = '1' }
+      continue
+    }
+    const key = attr.slice(0, eq).trim().toLowerCase()
+    const value = attr.slice(eq + 1).trim()
+    if (key === 'domain' && value) {
+      domain = value.replace(/^\./, '').toLowerCase()
+    } else if (key === 'path' && value.startsWith('/')) {
+      path = value
+    }
+  }
+  return `${pair!.split('=', 1)[0]!.trim()}\0${domain}\0${path}\0${partitioned}`
 }

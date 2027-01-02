@@ -174,6 +174,25 @@ describe('error handler cache-control', () => {
     expect(res.headers.get('cache-control')).toBe('no-store')
   })
 
+  it('ignores headers on an unhandled error', async () => {
+    const unhandled = Object.assign(new Error('upstream'), { unhandled: true, headers: { 'cache-control': 'public, max-age=3600', 'set-cookie': 'leak=1' } })
+    const res = await handle(unhandled, 'application/json')
+
+    expect(res.headers.get('cache-control')).toBe('no-cache')
+    expect(res.headers.getSetCookie()).toEqual([])
+  })
+
+  it('does not keep a route rule `max-age` on a session error', async () => {
+    const e = event('/api/user', 'application/json')
+    e.context.routeRules = { headers: { 'cache-control': 'public, max-age=60' } }
+    e.res.headers.set('cache-control', 'private, max-age=60')
+    Object.assign(e, { [Symbol.for('nuxt:sessions')]: { used: true, entries: new Map() } })
+    const res = await errorHandler(new Error('boom') as any, e, {
+      defaultHandler: () => Promise.resolve({ status: 500, statusText: 'Error', body: {}, headers: new Headers() }),
+    } as any) as Response
+    expect(res.headers.get('cache-control')).toBe('no-cache')
+  })
+
   it('keeps a cache-control the error page sets that rules out shared caching', async () => {
     serverFetch.mockResolvedValue(new Response('<html></html>', { headers: { 'cache-control': 'private, no-store' } }))
     const res = await handle(new HTTPError({ status: 404 }), 'text/html')
@@ -297,6 +316,29 @@ describe('HTML error page', () => {
     serverFetch.mockResolvedValue(new Response('<html></html>'))
     const withoutPolicy = await handle(new HTTPError({ status: 500 }), 'text/html', {}, '/page', policy('APP'))
     expect(withoutPolicy.headers.get('content-security-policy')).toBe('script-src \'nonce-APP\'')
+  })
+
+  it('lets the rendered error page supersede earlier staged cookies', async () => {
+    serverFetch.mockResolvedValue(new Response('<html></html>', { headers: { 'set-cookie': 'nuxt-session=; Max-Age=0; Path=/' } }))
+    const res = await handle(new HTTPError({ status: 401 }), 'text/html', {}, '/page', { 'set-cookie': 'nuxt-session=stale; Path=/' })
+
+    expect(res.headers.getSetCookie()).toEqual(['nuxt-session=; Max-Age=0; Path=/'])
+  })
+
+  it('lets error headers supersede earlier staged cookies and keeps staged cookies on static fallback', async () => {
+    const res = await handle(
+      new HTTPError({ status: 401, headers: { 'set-cookie': 'nuxt-session=; Max-Age=0; Path=/' } }),
+      'text/html',
+      { headers: { 'set-cookie': 'nuxt-session=stale; Path=/' } },
+      '/page',
+      { 'set-cookie': 'nuxt-session=stale; Path=/' },
+    )
+    expect(res.headers.getSetCookie()).toEqual(['nuxt-session=; Max-Age=0; Path=/'])
+
+    serverFetch.mockRejectedValue(new Error('render failed'))
+    const fallback = await handle(new HTTPError({ status: 500 }), 'text/html', {}, '/page', { 'set-cookie': 'nuxt-session=; Max-Age=0; Path=/', 'cache-control': 'no-store' })
+    expect(fallback.headers.getSetCookie()).toEqual(['nuxt-session=; Max-Age=0; Path=/'])
+    expect(fallback.headers.get('cache-control')).toBe('no-store')
   })
 
   it('lets the rendered error page set its own security headers', async () => {

@@ -7,7 +7,7 @@ import { createNuxtRenderer } from 'nuxt/internal/renderer'
 import { encodeDocument } from 'nuxt/internal/renderer/encode'
 
 import { NUXT_ASYNC_CONTEXT, NUXT_LEGACY_H3 } from '#internal/nuxt/nitro-config.mjs'
-import { toRequestEvent } from '../utils/event'
+import { markCachedSession, toRequestEvent } from '../utils/event'
 import { applyPrerenderHints } from '../utils/prerender'
 import { setErrorPageCacheControl } from '../utils/cache-control'
 import { toH3Error } from '../utils/error'
@@ -34,6 +34,8 @@ const handler: EventHandler = defineRenderHandler(async (event): Promise<Partial
     setResponseHeader(event, name, value)
   }
   setErrorPageCacheControl(event, response.status)
+  // `defineCachedEventHandler` gives the renderer a fresh `resProxy`, so middleware session state must be reflected on it
+  markCachedSession(event, response.status)
 
   if (import.meta.prerender) {
     applyPrerenderHints(event)

@@ -1,6 +1,7 @@
 import { getResponseHeader, setResponseHeader } from 'h3'
 import type { H3Event } from 'h3'
 
+import { privateCacheControl, usesSession } from 'nuxt/internal/renderer/headers'
 import { isRenderedErrorPage } from './error-page'
 import { getRouteRules } from './route-rules'
 
@@ -36,14 +37,19 @@ export function setErrorCacheControl (event: H3Event, error: { headers?: unknown
     setResponseHeader(event, 'cache-control', own)
     return
   }
-  const value = getResponseHeader(event, 'cache-control')
-  setResponseHeader(event, 'cache-control', errorCacheControl(value === undefined ? ruleCacheControl(event) : String(value)))
+  setResponseHeader(event, 'cache-control', errorCacheControl(ownCacheControl(event) ?? ruleCacheControl(event)))
+}
+
+/** The `cache-control` set on the event, without the `private` a session has added, which is added again when the error is sent. */
+export function ownCacheControl (event: H3Event): string | undefined {
+  const value = getResponseHeader(event, 'cache-control')?.toString()
+  return usesSession(event) ? value?.replace(/^private(?:, |$)/, '') || undefined : value
 }
 
 function setRuleErrorCacheControl (event: H3Event): void {
   const rule = ruleCacheControl(event)
   const value = getResponseHeader(event, 'cache-control')
-  if (value === undefined || String(value).trim() === rule) {
+  if (value === undefined || String(value).trim() === rule || (usesSession(event) && value === privateCacheControl(rule))) {
     setResponseHeader(event, 'cache-control', errorCacheControl(rule))
   }
 }

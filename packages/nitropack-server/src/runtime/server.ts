@@ -45,7 +45,7 @@ import {
 
 import { NUXT_ERROR_SIGNATURE, createError as createNuxtError } from '#app/error'
 import { fromHTTPError, withPortableStatus } from './utils/error'
-import { PORTABLE_EVENT, toPortableEvent } from './utils/event'
+import { PORTABLE_EVENT, markCachedSession, toPortableEvent } from './utils/event'
 import { baseURL } from '#internal/nuxt/paths'
 import { NUXT_LEGACY_H3 } from '#internal/nuxt/nitro-config.mjs'
 import { getRouteRules as getNuxtRouteRules } from './utils/route-rules'
@@ -93,7 +93,17 @@ export function defineHandler<Result> (handler: EventHandler<Result>): (event: H
   if (typeof handler !== 'function') {
     throw serverDiagnostics.NUXT_E8016({ received: handler === null ? '`null`' : `\`${typeof handler}\`` })
   }
-  return event => handler(toPortableEvent(event, { nodeResponse: NUXT_LEGACY_H3 }))
+  return (event) => {
+    // `defineCachedEventHandler` gives the handler a fresh `resProxy`, so middleware session state must be reflected on it
+    markCachedSession(event)
+    const result = handler(toPortableEvent(event, { nodeResponse: NUXT_LEGACY_H3 }))
+    const thenable = result as unknown as PromiseLike<Result> | undefined
+    if (thenable && typeof thenable.then === 'function') {
+      return thenable.then((value) => { markCachedSession(event); return value }) as unknown as Result
+    }
+    markCachedSession(event)
+    return result
+  }
 }
 
 export const defineEventHandler: typeof defineHandler = defineHandler
