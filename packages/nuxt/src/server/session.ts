@@ -97,9 +97,11 @@ interface EventSessions {
   entries: Map<string, SessionEntry>
   /** Whether the response depends on a session. */
   used?: boolean
+  /** The cookies written for the request, which a response may carry a copy of. */
+  written?: Set<string>
 }
 
-type SessionsEvent = SessionEvent & { [SESSIONS]?: EventSessions, context?: { cache?: unknown } }
+type SessionsEvent = SessionEvent & { [SESSIONS]?: EventSessions }
 
 /**
  * The session for the request, with the operations that write it back.
@@ -119,10 +121,8 @@ type SessionsEvent = SessionEvent & { [SESSIONS]?: EventSessions, context?: { ca
  * @since 4.6.0
  */
 export async function useSession<T extends SessionData = SessionData> (event: SessionEvent, config: SessionConfig = {}): Promise<SessionManager<T>> {
-  const sessions = sessionsOf(event)
-  const { req, context } = event as SessionsEvent
-  // keeps the request and cache flag, which a cached route replaces or mutates on the event while middleware waits for it
-  const own: SessionsEvent = { req, context: context?.cache ? { cache: context.cache } : undefined, get res () { return event.res }, [SESSIONS]: sessions }
+  const own = pinned(event)
+  const sessions = sessionsOf(own)
   const initial = await getSession<T>(own, config)
   const key = entryKey(own, config)
   // read on each access, as `clearSession` replaces the session
@@ -157,6 +157,7 @@ export async function useSession<T extends SessionData = SessionData> (event: Se
  * @since 4.6.0
  */
 export async function getSession<T extends SessionData = SessionData> (event: SessionEvent, config: SessionConfig = {}): Promise<Session<T>> {
+  event = pinned(event)
   const entry = getEntry(event, config)
   await entry.loading
   // an update that has started saves the session too
@@ -173,6 +174,7 @@ export async function getSession<T extends SessionData = SessionData> (event: Se
  * @since 4.6.0
  */
 export async function updateSession<T extends SessionData = SessionData> (event: SessionEvent, config: SessionConfig = {}, update: SessionUpdate<T> = {}): Promise<Session<T>> {
+  event = pinned(event)
   const entry = getEntry(event, config)
   await entry.loading
   await writeSession(event, config, entry, update as SessionUpdate)
@@ -190,11 +192,12 @@ async function writeSession (event: SessionEvent, config: SessionConfig, entry: 
   entry.writing = new Promise((resolve) => { done = resolve })
   await previous
   const { id, data } = entry.session!
-  const before = { ...data }
+  let before: SessionData | undefined
   try {
     if (!isCurrent() || (update === undefined && !entry.unsaved)) {
       return
     }
+    before = { ...data }
     Object.assign(data, typeof update === 'function' ? update(data) : update)
     const cookie = await buildSessionCookie(config, name, id, data)
     if (isCurrent()) {
@@ -202,10 +205,12 @@ async function writeSession (event: SessionEvent, config: SessionConfig, entry: 
       entry.unsaved = false
     }
   } catch (error) {
-    for (const key of Reflect.ownKeys(data)) {
-      Reflect.deleteProperty(data, key)
+    if (before) {
+      for (const key of Reflect.ownKeys(data)) {
+        Reflect.deleteProperty(data, key)
+      }
+      Object.assign(data, before)
     }
-    Object.assign(data, before)
     throw error
   } finally {
     done()
@@ -223,23 +228,27 @@ export async function clearSession (event: SessionEvent, config: SessionConfig =
   const cookie = serialize(name, '', { ...cookieOptions(config), maxAge: 0, expires: undefined })
   const session = createSession()
   markResponse(event, config)
-  sessionsOf(event).entries.set(entryKey(event, config), {
-    loading: Promise.resolve(session),
-    session,
-    unsaved: false,
-    writing: Promise.resolve(),
-    sealed: getCookie(event, name),
-  })
+  const sessions = sessionsOf(event)
+  // a cached route expires the cookie of the visitor too, whose session middleware may hold
+  for (const [key, req] of [[entryKey(event, config), event.req], [name, sessions.request]] as const) {
+    sessions.entries.set(key, { loading: Promise.resolve(session), session, unsaved: false, writing: Promise.resolve(), sealed: getCookie({ req }, name) })
+  }
   setSessionCookie(event, name, cookie)
+}
+
+/** The event with the request it has now, which a cached route replaces while a call waits. */
+function pinned (event: SessionsEvent): SessionsEvent {
+  const { req } = event
+  return { req, get res () { return event.res }, [SESSIONS]: sessionsOf(event) }
 }
 
 function sessionsOf (event: SessionsEvent): EventSessions {
   return event[SESSIONS] ??= { request: event.req, entries: new Map() }
 }
 
-/** Whether a cached route handles the event, on Nitro v3 or v2. Its request only has the cookies it is keyed on. */
+/** Whether a cached route handles the event. Its request only has the cookies it is keyed on. */
 function isCached (event: SessionsEvent): boolean {
-  return event.req.headers !== sessionsOf(event).request.headers || !!event.context?.cache
+  return event.req.headers !== sessionsOf(event).request.headers
 }
 
 /** A session a cached route has no cookie for (or a different cookie for) is kept apart from the one middleware uses. */
@@ -325,12 +334,13 @@ function responseHeaders ({ res }: SessionEvent): Headers[] {
 function markResponse (event: SessionsEvent, config: SessionConfig): void {
   const sessions = sessionsOf(event)
   const cached = isCached(event)
-  if (cached && !sessions.used && !getCookie(event, sessionName(config))) { return }
+  const keyed = cached && !!getCookie(event, sessionName(config))
+  if (cached && !sessions.used && !keyed) { return }
   for (const headers of responseHeaders(event)) {
     appendVary(headers, 'cookie')
   }
   // a route keyed on the cookie can be cached, unlike what one without it is given by middleware
-  if (!cached || sessions.used) {
+  if (!cached || (sessions.used && !keyed)) {
     keepSessionPrivate(event.res.headers)
     sessions.used = true
   }
@@ -346,6 +356,7 @@ function setSessionCookie (event: SessionEvent, name: string, cookie: string): v
     keepSessionPrivate(event.res.headers)
     sessionsOf(event).used = true
   }
+  ;(sessionsOf(event).written ??= new Set()).add(cookie)
   const prefix = `${name}=`
   for (const headers of responseHeaders(event)) {
     const others = headers.getSetCookie().filter(other => !other.startsWith(prefix))

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { createApp, createEvent, eventHandler, getQuery, setResponseHeader, toWebHandler } from 'h3'
+import { createApp, createEvent, eventHandler, getQuery, sendRedirect, setResponseHeader, toWebHandler } from 'h3'
 import { createHooks } from 'hookable'
 import type { NitroApp, NitroRuntimeHooks } from 'nitropack/types'
 import type { RequestEvent } from 'nuxt/server'
@@ -119,10 +119,18 @@ describe('sessions through the h3 request event', () => {
     await expect(response.json()).resolves.toEqual({ user: 'daniel' })
   })
 
-  it('keeps responses that use a session private, including returned Responses and swr cache-control', async () => {
+  /** An app with the hooks of the session plugin, as nitropack calls them. */
+  function createSessionApp () {
     const hooks = createHooks<NitroRuntimeHooks>()
     sessionResponse({ hooks } as unknown as NitroApp)
-    const app = createApp({ onBeforeResponse: (event, response) => hooks.callHook('beforeResponse', event, response as { body?: unknown }) })
+    return createApp({
+      onRequest: event => hooks.callHook('request', event),
+      onBeforeResponse: (event, response) => hooks.callHook('beforeResponse', event, response as { body?: unknown }),
+    })
+  }
+
+  it('keeps responses that use a session private, whatever sets their `cache-control`', async () => {
+    const app = createSessionApp()
     app.use('/session', defineEventHandler(async (event) => { await getSession(event, config) }))
     app.use('/no-store', defineEventHandler(async (event) => {
       event.res.headers.set('cache-control', 'no-store')
@@ -172,24 +180,22 @@ describe('sessions through the h3 request event', () => {
     expect(swr.headers.get('vary')).toBe('cookie')
   })
 
-  it('keeps `304` responses ended directly private and marks cached handlers private after middleware uses a session', async () => {
-    const hooks = createHooks<NitroRuntimeHooks>()
-    sessionResponse({ hooks } as unknown as NitroApp)
-    const app = createApp({
-      onRequest: event => hooks.callHook('request', event),
-      onBeforeResponse: (event, response) => hooks.callHook('beforeResponse', event, response as { body?: unknown }),
-    })
-    app.use('/not-modified', defineEventHandler(async (event) => { await getSession(event, config) }))
+  it('keeps a response private that a handler sends itself, without writing to it afterwards', async () => {
+    const app = createSessionApp()
+    app.use(defineEventHandler(async (event) => { await getSession(event, config) }))
     app.use('/not-modified', eventHandler((event) => {
       event.node.res.setHeader('cache-control', 'public, max-age=60, s-maxage=60')
       event.node.res.statusCode = 304
       event.node.res.end()
     }))
-    app.use('/cached-after-mw', defineEventHandler(async (event) => { await getSession(event, config) }))
-    app.use('/cached-after-mw', eventHandler((event) => {
-      event.context.cache = { options: { maxAge: 60 } }
-      return defineEventHandler(() => 'ok')(event)
+    app.use('/written', eventHandler((event) => {
+      event.node.res.setHeader('cache-control', 'public, max-age=60')
+      event.node.res.writeHead(200)
+      // a header set once the head is written throws
+      expect(event.node.res.getHeader('cache-control')).toBe('private, max-age=60')
+      event.node.res.end('ok')
     }))
+    app.use('/redirect', eventHandler(event => sendRedirect(event, '/')))
     const fetch = toWebHandler(app)
 
     const notModified = await fetch(new Request('http://localhost/not-modified'))
@@ -197,9 +203,71 @@ describe('sessions through the h3 request event', () => {
     expect(notModified.headers.get('cache-control')).toBe('private, max-age=60')
     expect(notModified.headers.get('vary')).toBe('cookie')
 
-    const cachedAfterMw = await fetch(new Request('http://localhost/cached-after-mw'))
-    expect(cachedAfterMw.headers.get('cache-control')).toBe('private')
-    expect(cachedAfterMw.headers.get('vary')).toBe('cookie')
+    const written = await fetch(new Request('http://localhost/written'))
+    expect(await written.text()).toBe('ok')
+    expect(written.headers.get('vary')).toBe('cookie')
+
+    const redirect = await fetch(new Request('http://localhost/redirect'))
+    expect(redirect.status).toBe(302)
+    expect(redirect.headers.get('cache-control')).toBe('private')
+  })
+
+  /** What nitropack's cached handler gives a handler: another event for the same context, with the headers the cache is keyed on. */
+  function cached (handler: ReturnType<typeof defineEventHandler>, keyed: string[] = []) {
+    return eventHandler((incoming) => {
+      const headers = Object.fromEntries(keyed.filter(name => name in incoming.node.req.headers).map(name => [name, incoming.node.req.headers[name]]))
+      const own: Record<string, unknown> = {}
+      const res = new Proxy(incoming.node.res, {
+        get: (target, property) => property === 'setHeader'
+          ? (name: string, value: unknown) => { own[name] = value }
+          : property === 'getHeader' ? (name: string) => own[name] : property === 'getHeaders' ? () => own : Reflect.get(target, property, target),
+      })
+      const event = createEvent(new Proxy(incoming.node.req, { get: (target, property) => property === 'headers' ? headers : Reflect.get(target, property, target) }), res)
+      event.context = incoming.context
+      event.context.cache = { options: { varies: keyed } }
+      return Promise.resolve(handler(event)).then(body => ({ body, headers: own }))
+    })
+  }
+
+  it('gives a cached handler the session only when its request has the cookie, and keeps what it responds with after middleware used one from being stored', async () => {
+    const signIn = serve(event => updateSession(event, config, { user: 'daniel' }))
+    const cookie = cookieFrom(await signIn(new Request('https://nuxt.com/')))
+
+    const app = createSessionApp()
+    app.use('/after-middleware', defineEventHandler(async (event) => { await getSession(event, config) }))
+    const read = defineEventHandler(async event => (await getSession(event, config)).data)
+    app.use('/after-middleware/keyed', cached(defineEventHandler(() => 'ok'), ['cookie']))
+    app.use('/keyed', cached(read, ['cookie']))
+    app.use(cached(read))
+    const fetch = toWebHandler(app)
+    const request = async (path: string) => {
+      const response = await fetch(new Request(`http://localhost${path}`, { headers: { cookie } }))
+      return { ...await response.json() as { body: unknown, headers: Record<string, unknown> }, cookies: response.headers.getSetCookie() }
+    }
+
+    // nothing is saved for a visitor from a route that was not given their cookie
+    expect(await request('/')).toEqual({ body: {}, headers: {}, cookies: [] })
+    expect(await request('/keyed')).toEqual({ body: { user: 'daniel' }, headers: { vary: 'cookie' }, cookies: [] })
+    // nitropack does not store a response that is `private`, which one for a cache keyed on the cookie need not be
+    expect(await request('/after-middleware')).toMatchObject({ body: {}, headers: { 'cache-control': 'private' } })
+    expect(await request('/after-middleware/keyed')).toMatchObject({ body: 'ok', headers: {} })
+  })
+
+  it('keeps the session of a cached handler apart from the one of the request, whichever is used first', async () => {
+    const signIn = serve(event => updateSession(event, config, { user: 'daniel' }))
+    const cookie = cookieFrom(await signIn(new Request('https://nuxt.com/')))
+
+    const app = createSessionApp()
+    let incoming: Parameters<ReturnType<typeof defineEventHandler>>[0]
+    app.use(eventHandler((event) => { incoming = event }))
+    app.use(cached(defineEventHandler(async (event) => {
+      const session = await useSession(event, config)
+      const visitor = await defineEventHandler(event => getSession(event, config))(incoming)
+      return { cached: session.data, visitor: visitor.data }
+    })))
+
+    const response = await toWebHandler(app)(new Request('http://localhost/', { headers: { cookie } }))
+    expect((await response.json() as { body: unknown }).body).toEqual({ cached: {}, visitor: { user: 'daniel' } })
   })
 
   it('reuses one web Request between `toRequestEvent` and `toPortableEvent`', async () => {
@@ -211,26 +279,6 @@ describe('sessions through the h3 request event', () => {
     }))
     await toWebHandler(app)(new Request('http://localhost/'))
     expect(same).toBe(true)
-  })
-
-  it('keeps cached routes cacheable per cookie and avoids persisting empty sessions without cookie', async () => {
-    const signIn = serve(event => updateSession(event, config, { user: 'daniel' }))
-    const cookie = cookieFrom(await signIn(new Request('https://nuxt.com/')))
-
-    const cachedFetch = serve(async (event) => {
-      ;(event as { context: Record<string, unknown> }).context.cache = { options: { maxAge: 60 } }
-      return (await getSession(event, config)).data
-    })
-    const stripped = await cachedFetch(new Request('https://nuxt.com/'))
-    expect(await stripped.json()).toEqual({})
-    expect(stripped.headers.getSetCookie()).toEqual([])
-    expect(stripped.headers.get('cache-control')).toBeNull()
-    expect(stripped.headers.get('vary')).toBeNull()
-
-    const keyed = await cachedFetch(new Request('https://nuxt.com/', { headers: { cookie } }))
-    expect(await keyed.json()).toEqual({ user: 'daniel' })
-    expect(keyed.headers.get('vary')).toBe('cookie')
-    expect(keyed.headers.get('cache-control')).toBeNull()
   })
 
   it('shares a session with a handler that a handler calls', async () => {

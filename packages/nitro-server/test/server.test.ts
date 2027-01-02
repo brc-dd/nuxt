@@ -289,13 +289,14 @@ describe('session helpers given an h3 v1 event', () => {
     expect(cleared.headers.getSetCookie()).toEqual([expect.stringMatching(/^nuxt-session=;.*Max-Age=0/)])
   })
 
-  async function withHooks (configure: (app: h3.H3, delegate: typeof import('../src/runtime/server')) => void) {
+  /** An app with the plugin, after the `request` hook of a plugin that is registered before it, as those of `nitro.plugins` are. */
+  async function withHooks (configure: (app: h3.H3, delegate: typeof import('../src/runtime/server')) => void, onRequest?: (event: h3.H3Event) => unknown) {
     const delegate = await import('../src/runtime/server')
     const { default: plugin } = await import('../src/runtime/plugins/error-cache-control')
-    const hooks: Record<string, ((...args: any[]) => unknown)[]> = {}
+    const hooks: Record<string, ((...args: any[]) => unknown)[]> = { request: onRequest ? [onRequest] : [] }
     const app = new h3.H3({
-      onRequest: (event) => {
-        for (const fn of hooks.request || []) { fn(event) }
+      onRequest: async (event) => {
+        for (const fn of hooks.request || []) { await fn(event) }
       },
       onResponse: (response, event) => {
         for (const fn of hooks.response || []) { fn(response, event) }
@@ -361,6 +362,46 @@ describe('session helpers given an h3 v1 event', () => {
     expect(fromMiddleware.status).toBe(401)
     expect(fromMiddleware.headers.get('cache-control')).toBe('private, no-store')
     expect(fromMiddleware.headers.getSetCookie()).toEqual([expect.stringMatching(/^nuxt-session=;.*Max-Age=0/)])
+  })
+
+  it('keeps what the `request` hook of a plugin that is registered earlier has done to a session', async () => {
+    const delegate = await import('../src/runtime/server')
+    const config = { password: 'x'.repeat(32) }
+    let seen: unknown
+    const app = await withHooks((app) => {
+      app.get('/', async (event) => {
+        seen = (await delegate.getSession(event as never, config)).data
+        return new Response('ok', { headers: { 'cache-control': 'public, max-age=60' } })
+      })
+    }, event => delegate.updateSession(event as never, config, { user: 'daniel' }))
+
+    const response = await app.request('/')
+    expect(seen).toEqual({ user: 'daniel' })
+    expect(response.headers.get('cache-control')).toBe('private, max-age=60')
+    expect(response.headers.getSetCookie()).toHaveLength(1)
+  })
+
+  it('sends what middleware writes to a session once a render has responded, after what it wrote before', async () => {
+    const delegate = await import('../src/runtime/server')
+    const { createEvent } = await import('../src/runtime/utils/base')
+    const config = { password: 'x'.repeat(32) }
+    const app = await withHooks((app) => {
+      app.use(async (event, next) => {
+        const session = await delegate.useSession(event as never, config)
+        const response = await next()
+        await (event.url.searchParams.has('clear') ? session.clear() : session.update({ seen: 1 }))
+        return response
+      })
+      // a render takes what is staged for its own response, as a cached route does
+      app.get('/', event => new Response('page', { headers: createEvent(event.req as never, event).res.headers }))
+    })
+    const last = async (response: Response) => {
+      const cookie = response.headers.getSetCookie().at(-1)!.split(';')[0]!
+      return cookie === 'nuxt-session=' ? 'cleared' : (await delegate.getSession(new H3Event(new Request('http://127.0.0.1/', { headers: { cookie } })), config)).data
+    }
+
+    expect(await last(await app.request('/'))).toEqual({ seen: 1 })
+    expect(await last(await app.request('/?clear'))).toBe('cleared')
   })
 
   it('gives a render the session as middleware left it', async () => {

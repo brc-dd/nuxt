@@ -182,6 +182,14 @@ describe('error handler cache-control', () => {
     expect(res.headers.getSetCookie()).toEqual([])
   })
 
+  it('sends the JSON body of an error as JSON, whatever `content-type` the error has', async () => {
+    const error = new HTTPError({ status: 404, headers: { 'content-type': 'text/html', 'x-own': '1' } })
+    const res = await handle(error, 'application/json', { headers: { 'content-type': 'application/json' } })
+
+    expect(res.headers.get('content-type')).toBe('application/json')
+    expect(res.headers.get('x-own')).toBe('1')
+  })
+
   it('does not keep a route rule `max-age` on a session error', async () => {
     const e = event('/api/user', 'application/json')
     e.context.routeRules = { headers: { 'cache-control': 'public, max-age=60' } }

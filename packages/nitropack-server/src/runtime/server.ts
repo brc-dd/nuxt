@@ -94,15 +94,11 @@ export function defineHandler<Result> (handler: EventHandler<Result>): (event: H
     throw serverDiagnostics.NUXT_E8016({ received: handler === null ? '`null`' : `\`${typeof handler}\`` })
   }
   return (event) => {
-    // `defineCachedEventHandler` gives the handler a fresh `resProxy`, so middleware session state must be reflected on it
-    markCachedSession(event)
     const result = handler(toPortableEvent(event, { nodeResponse: NUXT_LEGACY_H3 }))
-    const thenable = result as unknown as PromiseLike<Result> | undefined
-    if (thenable && typeof thenable.then === 'function') {
-      return thenable.then((value) => { markCachedSession(event); return value }) as unknown as Result
-    }
-    markCachedSession(event)
-    return result
+    if (!event.context?.cache) { return result }
+    // a cached handler has a response of its own, which does not have what middleware set
+    const mark = (value: Awaited<Result>) => { markCachedSession(event); return value }
+    return (typeof (result as { then?: unknown } | undefined)?.then === 'function' ? Promise.resolve(result).then(mark) : mark(result as Awaited<Result>)) as Result
   }
 }
 

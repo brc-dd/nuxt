@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { SESSIONS, finishSessionResponse, keepResponseHeaders, keepSessionPrivate, privateCacheControl } from '../../src/runtime/server/renderer/headers'
+import { SESSIONS, copyHeaders, finishSessionResponse, keepResponseHeaders, keepSessionPrivate, privateCacheControl } from '../../src/runtime/server/renderer/headers'
 
 describe('privateCacheControl', () => {
   it.each([
@@ -54,6 +54,31 @@ describe('keepResponseHeaders', () => {
     keepResponseHeaders(rotated, new Response('ok', { headers: { 'cache-control': 'public, max-age=60', 'set-cookie': 'nuxt-session=rotated; Path=/' } }))
     expect(rotated.res.headers.has('cache-control')).toBe(false)
     expect(rotated.res.headers.getSetCookie()).toEqual([])
+  })
+
+  it('keeps a later write when the response has a copy of an earlier one, and what is set for a response no session has marked', () => {
+    const rendered = {
+      res: { headers: new Headers({ 'set-cookie': 'nuxt-session=later; Path=/' }) },
+      [SESSIONS]: { entries: new Map([['nuxt-session', {}]]), used: true, written: new Set(['nuxt-session=earlier; Path=/', 'nuxt-session=later; Path=/']) },
+    }
+    keepResponseHeaders(rendered, new Response('page', { headers: { 'set-cookie': 'nuxt-session=earlier; Path=/' } }))
+    expect(rendered.res.headers.getSetCookie()).toEqual(['nuxt-session=later; Path=/'])
+
+    const unmarked = {
+      res: { headers: new Headers({ 'cache-control': 'public, max-age=60, s-maxage=60' }) },
+      [SESSIONS]: { entries: new Map([['nuxt-session;cached', {}]]) },
+    }
+    keepResponseHeaders(unmarked, new Response('cached', { headers: { 'cache-control': 'max-age=60' } }))
+    expect(unmarked.res.headers.get('cache-control')).toBe('public, max-age=60, s-maxage=60')
+  })
+})
+
+describe('copyHeaders', () => {
+  it('leaves out what describes the encoded body of a response that `fetch()` has decoded', () => {
+    const headers = { 'content-encoding': 'gzip', 'content-length': '96', 'content-type': 'application/json' }
+    const fetched = Object.defineProperty(new Response('{}', { headers }), 'url', { value: 'https://nuxt.com/api' })
+    expect(Object.fromEntries(copyHeaders(fetched))).toEqual({ 'content-type': 'application/json' })
+    expect(Object.fromEntries(copyHeaders(new Response('{}', { headers })))).toEqual(headers)
   })
 })
 

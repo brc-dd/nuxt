@@ -1,6 +1,6 @@
 import type { NuxtRequestEvent } from '@nuxt/schema'
 import { appendVary } from 'nuxt/internal/renderer/error'
-import { keepResponseHeaders, mergeHeaders } from 'nuxt/internal/renderer/headers'
+import { copyHeaders, keepResponseHeaders, mergeHeaders } from 'nuxt/internal/renderer/headers'
 
 import { setEventRouteRules } from './event.ts'
 import type { MatchRouteRules } from './renderer.ts'
@@ -92,7 +92,7 @@ function toResponse (result: unknown, event: NuxtRequestEvent): Response {
     return new Response(result.body, {
       status: result.status,
       statusText: result.statusText,
-      headers: mergeHeaders(new Headers(result.headers), event.res.headers),
+      headers: mergeHeaders(copyHeaders(result), event.res.headers),
     })
   }
 

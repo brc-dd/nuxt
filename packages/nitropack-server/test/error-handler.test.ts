@@ -29,12 +29,16 @@ vi.mock('../src/runtime/utils/route-rules', () => ({
 }))
 vi.mock('h3', async importOriginal => ({
   ...await importOriginal<typeof import('h3')>(),
-  send: (_event: unknown, body: string) => body,
+  send: (event: { node: { res: { end: () => void } } }, body: string) => {
+    event.node.res.end()
+    return body
+  },
 }))
 
 const { default: errorHandler } = await import('../src/runtime/handlers/error.ts')
 const { SSR_ERROR_PARAM, decodeSSRError } = await import('nuxt/internal/renderer/error')
 const { SESSIONS } = await import('nuxt/internal/renderer/headers')
+const { default: sessionResponse } = await import('../src/runtime/plugins/session-response.ts')
 
 function handle (error: Error, accept: string, defaults: { status?: number, statusText?: string, body?: unknown, headers?: Record<string, string> } = {}, path = '/unknown', session = false) {
   const req = new IncomingMessage(new Socket())
@@ -44,7 +48,9 @@ function handle (error: Error, accept: string, defaults: { status?: number, stat
   const res = new ServerResponse(req)
   const event = createEvent(req, res)
   if (session) {
-    Object.assign(event, { [SESSIONS]: { used: true, entries: new Map() } })
+    // as for a request that has used a session: the session plugin sends its response as `private`
+    sessionResponse({ hooks: { hook: (name: string, hook: (event: unknown) => void) => name === 'request' && hook(event) } } as never)
+    ;(event.context as { [SESSIONS]?: { used?: boolean } })[SESSIONS]!.used = true
   }
   const body = errorHandler(error as any, event, {
     defaultHandler: () => Promise.resolve({

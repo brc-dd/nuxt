@@ -23,10 +23,15 @@ export default definePlugin((nitroApp) => {
       : result
   })
   nitroApp.hooks?.hook('request', (event) => {
-    // kept before a cached route replaces the request, or shared from a failed render to `/__nuxt_error`
+    const target = event as { [SESSIONS]?: unknown }
+    // shared from a failed render to `/__nuxt_error`
     const shared = ((event as H3Event).context.nuxt as { [SESSIONS]?: { request?: unknown } } | undefined)?.[SESSIONS]
-    if (shared) { shared.request = event.req }
-    ;(event as { [SESSIONS]?: unknown })[SESSIONS] = shared ?? { request: event.req, entries: new Map() }
+    if (shared) {
+      shared.request = event.req
+      target[SESSIONS] = shared
+    }
+    // kept before a cached route replaces the request, unless a plugin registered earlier has used a session in its own hook
+    target[SESSIONS] ??= { request: event.req, entries: new Map() }
   })
   nitroApp.hooks?.hook('response', (response, event) => {
     setErrorCacheControl(response, event as H3Event)

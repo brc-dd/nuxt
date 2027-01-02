@@ -1064,13 +1064,64 @@ describe('the `vary` and `cache-control` headers', () => {
     expect((await getSession(forward, config)).data).toEqual({ user: 'daniel' })
     await forwardSession.clear()
     expect((await getSession(forward, config)).data).toEqual({})
+  })
 
-    // mutating `event.context.cache` after `useSession` (as Nitro v2 cached routes do) keeps the manager on its own session
-    const mutated = event()
-    const mutatedSession = await useSession(mutated, config)
-    await mutatedSession.update({ step: 1 })
-    ;(mutated as { context: Record<string, unknown> }).context.cache = { options: { maxAge: 60 } }
-    await mutatedSession.update({ step: 2 })
-    expect(mutatedSession.data).toEqual({ step: 2 })
+  it('finishes a call for the request it was made with when the request is replaced meanwhile', async () => {
+    const first = event()
+    await updateSession(first, config, { user: 'daniel' })
+    const cookie = sessionCookie(first)
+
+    const e = event(cookie)
+    const read = getSession(e, config)
+    const write = updateSession(e, config, { seen: 1 })
+    ;(e as { req: Request }).req = new Request('https://nuxt.com/')
+    expect((await read).data).toMatchObject({ user: 'daniel' })
+    expect((await write).data).toEqual({ user: 'daniel', seen: 1 })
+    expect((await getSession(event(sessionCookie(e)), config)).data).toEqual({ user: 'daniel', seen: 1 })
+  })
+
+  it('keeps a session cleared by a request that was not given its cookie', async () => {
+    const first = event()
+    await updateSession(first, config, { user: 'daniel' })
+
+    const e = event(sessionCookie(first))
+    const session = await useSession(e, config)
+    ;(e as { req: Request }).req = new Request('https://nuxt.com/')
+    await clearSession(e, config)
+    await session.update({ seen: 1 })
+    expect(session.data).toEqual({ seen: 1 })
+  })
+
+  it('marks what a request that was not given the cookie responds with once another has used a session, unless it is keyed on the cookie', async () => {
+    const first = event()
+    await updateSession(first, config, { user: 'daniel' })
+    const cookie = sessionCookie(first)
+    const replaced = async (keyed: boolean) => {
+      const e = event(cookie)
+      await getSession(e, config)
+      Object.assign(e, { req: new Request('https://nuxt.com/', { headers: keyed ? { cookie } : undefined }), res: { headers: new Headers() } })
+      await getSession(e, config)
+      return e.res.headers
+    }
+
+    expect(Object.fromEntries(await replaced(false))).toEqual({ 'cache-control': 'private', 'vary': 'cookie' })
+    expect(Object.fromEntries(await replaced(true))).toEqual({ vary: 'cookie' })
+  })
+
+  it('does not take what an app keeps in `event.context.cache` for a cached route', async () => {
+    const e = event()
+    ;(e as { context: Record<string, unknown> }).context.cache = { options: { maxAge: 60 } }
+    await getSession(e, config)
+    expect(e.res.headers.getSetCookie()).toHaveLength(1)
+    expect(e.res.headers.get('cache-control')).toBe('private')
+  })
+
+  it('settles later calls when the data of a session cannot be copied', async () => {
+    const e = event()
+    const session = await getSession(e, config)
+    Object.defineProperty(session.data, 'broken', { enumerable: true, configurable: true, get () { throw new Error('getter') } })
+    await expect(updateSession(e, config, { user: 'daniel' })).rejects.toThrow('getter')
+    delete session.data.broken
+    await expect(updateSession(e, config, { user: 'daniel' })).resolves.toMatchObject({ data: { user: 'daniel' } })
   })
 })

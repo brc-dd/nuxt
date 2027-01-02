@@ -45,17 +45,19 @@ export const SESSIONS: unique symbol = Symbol.for('nuxt:sessions') as never
  * @internal
  */
 export function keepResponseHeaders (event: { res: { headers: Headers, errHeaders?: Headers }, [SESSIONS]?: unknown, context?: object }, response: unknown): void {
-  const sessions = ((event[SESSIONS] ?? (event.context as { [SESSIONS]?: unknown } | undefined)?.[SESSIONS]) as { entries: Map<string, unknown> } | undefined)?.entries
+  const sessions = (event[SESSIONS] ?? (event.context as { [SESSIONS]?: unknown } | undefined)?.[SESSIONS]) as { entries: Map<string, unknown>, used?: boolean, written?: Set<string> } | undefined
   const own = (response as { headers?: unknown } | undefined)?.headers
-  if (!sessions?.size || !(own instanceof Headers)) { return }
+  if (!sessions?.used || !(own instanceof Headers)) { return }
   const { headers, errHeaders = headers } = event.res
   if (own.has('cache-control') && !/(?:^|,)\s*no-store(?=$|[=\s,])/i.test(headers.get('cache-control') || '')) {
     headers.delete('cache-control')
   }
   const nameOf = (cookie: string) => cookie.split('=', 1)[0]!.trim()
   const replaced = own.getSetCookie()
+    // a cookie the session helpers wrote is a copy of what was staged when the response was made, which a later write replaces
+    .filter(cookie => !sessions.written?.has(cookie))
     .map(nameOf)
-    .filter(name => sessions.has(name) || sessions.has(`${name};cached`))
+    .filter(name => sessions.entries.has(name) || sessions.entries.has(`${name};cached`))
   for (const staged of replaced.length ? new Set([headers, errHeaders]) : []) {
     const kept = staged.getSetCookie().filter(cookie => !replaced.includes(nameOf(cookie)))
     staged.delete('set-cookie')
@@ -77,9 +79,24 @@ export function mutableResponse (response: Response): Response {
     return new Response(response.body, {
       status: response.status,
       statusText: response.statusText,
-      headers: new Headers(response.headers),
+      headers: copyHeaders(response),
     })
   }
+}
+
+/**
+ * The headers for a copy of `response`. `fetch()` has decoded the body of a response it returned,
+ * which a server only knows from its `url`, and a copy has none.
+ *
+ * @internal
+ */
+export function copyHeaders (response: Response): Headers {
+  const headers = new Headers(response.headers)
+  if (response.url && /^(?:\s*(?:x-)?(?:gzip|deflate|br)\s*(?:,|$))+$/i.test(headers.get('content-encoding') || '')) {
+    headers.delete('content-encoding')
+    headers.delete('content-length')
+  }
+  return headers
 }
 
 /**

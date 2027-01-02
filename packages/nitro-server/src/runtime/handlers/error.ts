@@ -76,7 +76,8 @@ async function renderError (...[_error, event, { defaultHandler }]: Parameters<N
     mergeHeaders(headers, responseHeaders, setCookies)
   }
   const errorHeaders = new Headers(error.unhandled ? undefined : error.headers)
-  const errorHeaderKeys = [...errorHeaders.keys()].filter(name => name !== 'vary' && name !== 'set-cookie')
+  // the `content-type` is that of the body, which is not the error's
+  const errorHeaderKeys = [...errorHeaders.keys()].filter(name => name !== 'vary' && name !== 'set-cookie' && name !== 'content-type')
   removeCookies(headers, errorHeaders)
   setCookies.clear()
   for (const cookie of headers.getSetCookie()) { setCookies.add(cookie) }

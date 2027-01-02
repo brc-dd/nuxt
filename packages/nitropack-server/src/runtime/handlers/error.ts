@@ -9,11 +9,11 @@ import type { SerializedErrorCause } from '#app/types'
 import { useNitroApp, useRuntimeConfig } from 'nitropack/runtime'
 import { NUXT_INLINE_ERROR_RENDERING } from 'nuxt/internal/renderer-config'
 import { SSR_ERROR_PARAM, encodeSSRError } from 'nuxt/internal/renderer/error'
-import { SESSIONS, keepDocumentDirectives, keepSessionPrivate, usesSession } from 'nuxt/internal/renderer/headers'
+import { SESSIONS, keepDocumentDirectives, usesSession } from 'nuxt/internal/renderer/headers'
 import type { SSRErrorInput } from 'nuxt/internal/renderer/error'
 import { getServedBaseURL } from '../utils/base-url'
 import { isJsonRequest } from '../utils/error'
-import { NodeResponseHeaders, getFetchedRequestContext } from '../utils/event'
+import { getFetchedRequestContext } from '../utils/event'
 import { applyPrerenderHints } from '../utils/prerender'
 import { errorCacheControl, ownCacheControl, ruleCacheControl, setErrorCacheControl } from '../utils/cache-control'
 
@@ -61,7 +61,7 @@ export default <NitroErrorHandler> async function errorhandler (error, event, { 
       appendVary(event, 'accept, sec-fetch-mode')
     }
     setResponseStatus(event, status, statusText)
-    return sendError(event, typeof body === 'string' ? body : JSON.stringify(toJSONErrorBody(error, body, status, statusText), null, 2))
+    return send(event, typeof body === 'string' ? body : JSON.stringify(toJSONErrorBody(error, body, status, statusText), null, 2))
   }
 
   // invoke default Nitro error handler (which will log appropriately if required)
@@ -79,7 +79,7 @@ export default <NitroErrorHandler> async function errorhandler (error, event, { 
     setResponseHeaders(event, defaultRes.headers)
     appendVary(event, 'accept, sec-fetch-mode')
     setResponseStatus(event, defaultRes.status, defaultRes.statusText)
-    return sendError(event, JSON.stringify(defaultRes.body, null, 2))
+    return send(event, JSON.stringify(defaultRes.body, null, 2))
   }
 
   if (import.meta.dev && typeof defaultRes.body !== 'string' && Array.isArray(defaultRes.body.stack)) {
@@ -119,15 +119,14 @@ export default <NitroErrorHandler> async function errorhandler (error, event, { 
   }
 
   // HTML response (via SSR)
-  const outerSessions: { entries: Map<string, unknown>, used?: boolean } = ((event.context as { [SESSIONS]?: { entries: Map<string, unknown>, used?: boolean } })[SESSIONS]
-    ??= (event as { [SESSIONS]?: { entries: Map<string, unknown>, used?: boolean } })[SESSIONS]
-    ?? { entries: new Map() })
-  const errorSessions = { entries: outerSessions.entries, used: outerSessions.used }
+  // the error page sees what the failed request has done to a session, such as clearing it
+  const outerSessions = (event.context as { [SESSIONS]?: { entries: Map<string, unknown>, used?: boolean } })[SESSIONS]
+  const errorSessions = outerSessions && { entries: outerSessions.entries, used: outerSessions.used }
   const errorContext: NuxtRequestContext = {
     '~rendering-error': true,
     ...(errorCause !== undefined && { '~error-cause': errorCause }),
   }
-  Object.defineProperty(errorContext, SESSIONS, { value: errorSessions })
+  if (errorSessions) { Object.defineProperty(errorContext, SESSIONS, { value: errorSessions }) }
   const res = isRenderingError
     ? null
     : await useNitroApp().localFetch(
@@ -138,7 +137,7 @@ export default <NitroErrorHandler> async function errorhandler (error, event, { 
           context: { nuxt: errorContext },
         },
       ).catch(() => null)
-  if (errorSessions.used) { outerSessions.used = true }
+  if (errorSessions?.used) { outerSessions!.used = true }
 
   if (event.handled) { return }
 
@@ -151,7 +150,7 @@ export default <NitroErrorHandler> async function errorhandler (error, event, { 
     } else if (import.meta.dev && devError) {
       const body = await devError.page().catch(() => undefined)
       if (body) {
-        return sendError(event, body)
+        return send(event, body)
       }
     }
 
@@ -160,7 +159,7 @@ export default <NitroErrorHandler> async function errorhandler (error, event, { 
       // TODO: Support `message` in template
       (errorObject as any).description = errorObject.message
     }
-    return sendError(event, template(errorObject))
+    return send(event, template(errorObject))
   }
 
   let html = await res.text()
@@ -199,7 +198,7 @@ export default <NitroErrorHandler> async function errorhandler (error, event, { 
     }
   }
 
-  return sendError(event, html)
+  return send(event, html)
 }
 
 /** The stacks of an error and its causes as raised, before Nitro rewrites them. */
@@ -236,12 +235,6 @@ function toJSONErrorBody (error: { message: string, data?: unknown, unhandled?: 
     statusText,
     ...!error.unhandled && { message: error.message, data: error.data },
   }
-}
-
-/** Send `body`, which only the visitor may keep when the request used a session. */
-function sendError (event: H3Event, body: string): Promise<void> {
-  if (usesSession(event)) { keepSessionPrivate(new NodeResponseHeaders(event.node.res) as unknown as Headers, event.node.res.statusCode) }
-  return send(event, body)
 }
 
 /** Send the headers of an error the app raised. */

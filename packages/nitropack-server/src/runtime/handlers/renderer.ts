@@ -35,7 +35,7 @@ const handler: EventHandler = defineRenderHandler(async (event): Promise<Partial
   }
   setErrorPageCacheControl(event, response.status)
   // `defineCachedEventHandler` gives the renderer a fresh `resProxy`, so middleware session state must be reflected on it
-  markCachedSession(event, response.status)
+  markCachedSession(event)
 
   if (import.meta.prerender) {
     applyPrerenderHints(event)
