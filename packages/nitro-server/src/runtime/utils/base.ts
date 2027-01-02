@@ -1,7 +1,7 @@
 import { H3Event } from 'nitro/h3'
 import type { ServerRequest } from 'srvx'
 import { withoutTrailingSlash } from 'ufo'
-import { SESSIONS } from 'nuxt/internal/renderer/headers'
+import { SESSIONS, removeCookies } from 'nuxt/internal/renderer/headers'
 import { urlHash } from 'nuxt/internal/renderer/url'
 
 /**
@@ -54,41 +54,6 @@ export function createEvent (request: ServerRequest, incoming?: H3Event): H3Even
   event.url = withoutBaseURL(event.url, BASE_URL)
 
   return event
-}
-
-/** Remove the cookies from `headers` that `sent` sets for the same scope, as a browser keeps the last one. */
-export function removeCookies (headers: Headers, sent: Headers): void {
-  const existing = headers.getSetCookie()
-  const sentCookies = sent.getSetCookie()
-  if (!existing.length || !sentCookies.length) { return }
-  const keys = new Set(sentCookies.map(cookieKey))
-  const kept = existing.filter(cookie => !keys.has(cookieKey(cookie)))
-  headers.delete('set-cookie')
-  for (const cookie of kept) {
-    headers.append('set-cookie', cookie)
-  }
-}
-
-function cookieKey (cookie: string): string {
-  const [pair, ...attrs] = cookie.split(';')
-  let domain = ''
-  let path = ''
-  let partitioned = ''
-  for (const attr of attrs) {
-    const eq = attr.indexOf('=')
-    if (eq === -1) {
-      if (attr.trim().toLowerCase() === 'partitioned') { partitioned = '1' }
-      continue
-    }
-    const key = attr.slice(0, eq).trim().toLowerCase()
-    const value = attr.slice(eq + 1).trim()
-    if (key === 'domain' && value) {
-      domain = value.replace(/^\./, '').toLowerCase()
-    } else if (key === 'path' && value.startsWith('/')) {
-      path = value
-    }
-  }
-  return `${pair!.split('=', 1)[0]!.trim()}\0${domain}\0${path}\0${partitioned}`
 }
 
 /** Remove `vary` tokens from `headers` that `sent` already covers. */

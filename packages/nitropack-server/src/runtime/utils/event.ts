@@ -1,7 +1,8 @@
 import { createError, getRequestHost, getRequestProtocol, getRequestURL, readRawBody } from 'h3'
 import type { H3Event } from 'h3'
 import { decodePath } from 'ufo'
-import { SESSIONS, privateCacheControl, usesSession } from 'nuxt/internal/renderer/headers'
+import { appendVary } from 'nuxt/internal/renderer/error'
+import { SESSIONS, hasNoStore, keepSessionPrivate } from 'nuxt/internal/renderer/headers'
 import type { RendererEvent } from 'nuxt/internal/renderer/runtime'
 import type { NuxtRequestContext, RequestEvent } from 'nuxt/schema'
 
@@ -337,10 +338,20 @@ function toOneShotStream (event: H3Event, req: H3Event['node']['req'] & Record<P
  */
 export function markCachedSession (event: H3Event): void {
   const options = (event.context.cache as { options?: { varies?: string[] } } | undefined)?.options
+  const sessions = (event.context as { [SESSIONS]?: { used?: boolean, res?: H3Event['node']['res'] } })[SESSIONS]
   // a cache keyed on the cookie only gives the response to the visitor it was made for
-  if (!options || !usesSession(event) || options.varies?.some(name => name.toLowerCase() === 'cookie')) { return }
-  const headers = new NodeResponseHeaders(event.node.res)
-  headers.set('cache-control', privateCacheControl(headers.get('cache-control') ?? undefined))
+  if (!options || !sessions?.used || options.varies?.some(name => name.toLowerCase() === 'cookie')) { return }
+  const headers = new NodeResponseHeaders(event.node.res) as unknown as Headers
+  // nitropack sends the `cache-control` and `vary` of a cached handler in place of those the request has by then
+  if (sessions.res && sessions.res !== event.node.res) {
+    const outer = new NodeResponseHeaders(sessions.res)
+    const cacheControl = outer.get('cache-control')
+    if (cacheControl && (!headers.has('cache-control') || (hasNoStore(cacheControl) && !hasNoStore(headers.get('cache-control'))))) {
+      headers.set('cache-control', cacheControl)
+    }
+    appendVary(headers, outer.get('vary') || '')
+  }
+  keepSessionPrivate(headers)
 }
 
 export const PORTABLE_EVENT = '~portable'

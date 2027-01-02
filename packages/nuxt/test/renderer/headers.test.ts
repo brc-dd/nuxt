@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { SESSIONS, copyHeaders, finishSessionResponse, keepResponseHeaders, keepSessionPrivate, privateCacheControl } from '../../src/runtime/server/renderer/headers'
+import { SESSIONS, copyHeaders, finishSessionResponse, keepResponseHeaders, keepSessionPrivate, mutableResponse, privateCacheControl } from '../../src/runtime/server/renderer/headers'
 
 describe('privateCacheControl', () => {
   it.each([
@@ -48,18 +48,26 @@ describe('keepResponseHeaders', () => {
     expect(noStore.res.headers.get('cache-control')).toBe('private, no-store')
 
     const rotated = {
-      res: { headers: new Headers({ 'cache-control': 'private, x-no-store=1', 'set-cookie': 'nuxt-session=stale; Path=/' }) },
+      res: { headers: new Headers([['cache-control', 'private, x-no-store=1'], ['set-cookie', 'theme=dark; Path=/'], ['set-cookie', 'nuxt-session=stale; Path=/']]) },
       [SESSIONS]: { entries: new Map([['nuxt-session', {}]]), used: true },
     }
     keepResponseHeaders(rotated, new Response('ok', { headers: { 'cache-control': 'public, max-age=60', 'set-cookie': 'nuxt-session=rotated; Path=/' } }))
     expect(rotated.res.headers.has('cache-control')).toBe(false)
-    expect(rotated.res.headers.getSetCookie()).toEqual([])
+    // only the cookie the response replaces is dropped
+    expect(rotated.res.headers.getSetCookie()).toEqual(['theme=dark; Path=/'])
+
+    // nothing is touched for a request without a session, or for what is not a response
+    const untouched = { res: { headers: new Headers({ 'cache-control': 'no-cache' }) }, [SESSIONS]: { entries: new Map() } }
+    keepResponseHeaders(untouched, new Response('ok', { headers: { 'cache-control': 'public' } }))
+    keepResponseHeaders(rotated, { headers: { 'set-cookie': 'theme=light' } })
+    expect(untouched.res.headers.get('cache-control')).toBe('no-cache')
+    expect(rotated.res.headers.getSetCookie()).toEqual(['theme=dark; Path=/'])
   })
 
   it('keeps a later write when the response has a copy of an earlier one, and what is set for a response no session has marked', () => {
     const rendered = {
       res: { headers: new Headers({ 'set-cookie': 'nuxt-session=later; Path=/' }) },
-      [SESSIONS]: { entries: new Map([['nuxt-session', {}]]), used: true, written: new Set(['nuxt-session=earlier; Path=/', 'nuxt-session=later; Path=/']) },
+      [SESSIONS]: { entries: new Map([['nuxt-session', {}]]), used: true, moved: new Set(['nuxt-session=earlier; Path=/']) },
     }
     keepResponseHeaders(rendered, new Response('page', { headers: { 'set-cookie': 'nuxt-session=earlier; Path=/' } }))
     expect(rendered.res.headers.getSetCookie()).toEqual(['nuxt-session=later; Path=/'])
@@ -97,6 +105,11 @@ describe('finishSessionResponse', () => {
 
     const err = finishSessionResponse(used, new Response('gone', { status: 410 }))
     expect(err.headers.get('cache-control')).toBe('private, no-cache')
+
+    // a response that cannot be rebuilt, such as `Response.error()` or a `101`, is left as it is
+    const error = Response.error()
+    expect(finishSessionResponse(used, error)).toBe(error)
+    expect(mutableResponse(error)).toBe(error)
 
     const unused = { [SESSIONS]: { entries: new Map() } }
     const pub = finishSessionResponse(unused, new Response('ok', { headers: { 'cache-control': 'public, max-age=60' } }))

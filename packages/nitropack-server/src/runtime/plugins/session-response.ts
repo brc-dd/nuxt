@@ -13,8 +13,8 @@ export default (nitroApp: NitroApp): void => {
       shared.request = toPortableEvent(event).req
       context[SESSIONS] = shared
     }
-    // the request the event arrived with, before a cached handler is given another one
-    context[SESSIONS] ??= { get request () { return toPortableEvent(event).req }, entries: new Map() }
+    // the request and response the event arrived with, before a cached handler is given others
+    context[SESSIONS] ??= { get request () { return toPortableEvent(event).req }, res: event.node.res, entries: new Map() }
     // a response that a handler sends itself skips `beforeResponse` or has its head written by then: node writes
     // it through `writeHead`, also for a stream, and a response that is not a node one only has `end`
     const { res } = event.node

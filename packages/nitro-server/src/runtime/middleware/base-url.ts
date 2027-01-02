@@ -3,7 +3,8 @@ import { useRuntimeConfig } from 'nitro/runtime-config'
 
 import { urlHash } from 'nuxt/internal/renderer/url'
 import { baseURLDispatchState } from '#internal/nuxt/host'
-import { removeCookies, removeVary } from '../utils/base'
+import { removeCookies } from 'nuxt/internal/renderer/headers'
+import { removeVary } from '../utils/base'
 
 import '../context'
 import { serverFetch } from 'nitro'

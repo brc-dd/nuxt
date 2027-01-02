@@ -44,18 +44,18 @@ export const SESSIONS: unique symbol = Symbol.for('nuxt:sessions') as never
  *
  * @internal
  */
-export function keepResponseHeaders (event: { res: { headers: Headers, errHeaders?: Headers }, [SESSIONS]?: unknown, context?: object }, response: unknown): void {
-  const sessions = (event[SESSIONS] ?? (event.context as { [SESSIONS]?: unknown } | undefined)?.[SESSIONS]) as { entries: Map<string, unknown>, used?: boolean, written?: Set<string> } | undefined
+export function keepResponseHeaders (event: { res: { headers: Headers, errHeaders?: Headers }, [SESSIONS]?: unknown }, response: unknown): void {
+  const sessions = event[SESSIONS] as { entries: Map<string, unknown>, used?: boolean, moved?: Set<string> } | undefined
   const own = (response as { headers?: unknown } | undefined)?.headers
   if (!sessions?.used || !(own instanceof Headers)) { return }
   const { headers, errHeaders = headers } = event.res
-  if (own.has('cache-control') && !/(?:^|,)\s*no-store(?=$|[=\s,])/i.test(headers.get('cache-control') || '')) {
+  if (own.has('cache-control') && !hasNoStore(headers.get('cache-control'))) {
     headers.delete('cache-control')
   }
   const nameOf = (cookie: string) => cookie.split('=', 1)[0]!.trim()
   const replaced = own.getSetCookie()
-    // a cookie the session helpers wrote is a copy of what was staged when the response was made, which a later write replaces
-    .filter(cookie => !sessions.written?.has(cookie))
+    // a cookie that left with the response before a session was written again is a copy, which that write replaces
+    .filter(cookie => !sessions.moved?.has(cookie))
     .map(nameOf)
     .filter(name => sessions.entries.has(name) || sessions.entries.has(`${name};cached`))
   for (const staged of replaced.length ? new Set([headers, errHeaders]) : []) {
@@ -112,6 +112,11 @@ export function finishSessionResponse (event: object, response: Response): Respo
 }
 
 /** @internal */
+export function hasNoStore (value: string | null | undefined): boolean {
+  return /(?:^|,)\s*no-store(?=$|[=\s,])/i.test(value || '')
+}
+
+/** @internal */
 export function usesSession (event: object): boolean {
   const target = event as { [SESSIONS]?: { used?: boolean }, context?: { [SESSIONS]?: { used?: boolean } } }
   return !!(target[SESSIONS]?.used || target.context?.[SESSIONS]?.used)
@@ -138,4 +143,43 @@ export function privateCacheControl (value = '', status = 200): string {
   const kept = directives.filter(directive => directive && !/^(?:public|private|s-maxage)(?=$|[=\s])/i.test(directive))
   // a browser may keep an error, such as a `410`, for as long as it likes
   return ['private', ...(status < 400 || kept.length ? kept : ['no-cache'])].join(', ')
+}
+
+/**
+ * Remove the cookies from `headers` that `sent` sets for the same scope, as a browser keeps the last one.
+ *
+ * @internal
+ */
+export function removeCookies (headers: Headers, sent: Headers): void {
+  const existing = headers.getSetCookie()
+  const sentCookies = sent.getSetCookie()
+  if (!existing.length || !sentCookies.length) { return }
+  const keys = new Set(sentCookies.map(cookieKey))
+  const kept = existing.filter(cookie => !keys.has(cookieKey(cookie)))
+  headers.delete('set-cookie')
+  for (const cookie of kept) {
+    headers.append('set-cookie', cookie)
+  }
+}
+
+function cookieKey (cookie: string): string {
+  const [pair, ...attrs] = cookie.split(';')
+  let domain = ''
+  let path = ''
+  let partitioned = ''
+  for (const attr of attrs) {
+    const eq = attr.indexOf('=')
+    if (eq === -1) {
+      if (attr.trim().toLowerCase() === 'partitioned') { partitioned = '1' }
+      continue
+    }
+    const key = attr.slice(0, eq).trim().toLowerCase()
+    const value = attr.slice(eq + 1).trim()
+    if (key === 'domain' && value) {
+      domain = value.replace(/^\./, '').toLowerCase()
+    } else if (key === 'path' && value.startsWith('/')) {
+      path = value
+    }
+  }
+  return `${pair!.split('=', 1)[0]!.trim()}\0${domain}\0${path}\0${partitioned}`
 }

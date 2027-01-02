@@ -2,7 +2,7 @@ import { joinURL, withQuery } from 'ufo'
 import { SSR_ERROR_PARAM, appendVary, describeError, encodeSSRError, isExpectedError, isJsonRequest } from 'nuxt/internal/renderer/error'
 import type { DescribedError } from 'nuxt/internal/renderer/error'
 import { encodeDocument } from 'nuxt/internal/renderer/encode'
-import { SESSIONS, finishSessionResponse, keepDocumentDirectives, keepResponseHeaders, mergeHeaders, mutableResponse, usesSession } from 'nuxt/internal/renderer/headers'
+import { SESSIONS, finishSessionResponse, hasNoStore, keepDocumentDirectives, keepResponseHeaders, mergeHeaders, usesSession } from 'nuxt/internal/renderer/headers'
 import { claimServerHooks } from 'nuxt/internal/server-default'
 import { createError } from 'nuxt/server'
 import type { NuxtRendererOptions } from 'nuxt/internal/renderer/runtime'
@@ -135,30 +135,28 @@ export function createFetchHandler (renderer: NuxtRenderer, matchRouteRules: Mat
       }
       request.signal.throwIfAborted()
       event.url = url
-      let response = applyHeaders(await renderer.fetch(event), rules.headers)
+      const response = await renderer.fetch(event)
+      applyHeaders(response, rules.headers)
       if (import.meta.prerender) {
-        response = applyPrerenderHints(event, response)
+        applyPrerenderHints(event, response)
       }
       return finishSessionResponse(event, response)
     } catch (error) {
       request.signal.throwIfAborted()
-      let response = applyHeaders(await renderError(renderer, request, error, event, rules, context), rules.headers)
+      const response = await renderError(renderer, request, error, event, rules, context)
+      applyHeaders(response, rules.headers)
       if (import.meta.prerender) {
-        response = applyPrerenderHints(event, response)
+        applyPrerenderHints(event, response)
       }
       return finishSessionResponse(event, response)
     }
   }
 }
 
-function applyHeaders (response: Response, headers: Record<string, string> | undefined): Response {
-  if (!headers) { return response }
-  let target = response
+function applyHeaders (response: Response, headers: Record<string, string> | undefined): void {
   for (const name in headers) {
-    if (target === response) { target = mutableResponse(response) }
-    target.headers.set(name, headers[name]!)
+    response.headers.set(name, headers[name]!)
   }
-  return target
 }
 
 /**
@@ -224,13 +222,11 @@ function appendSearch (target: string, search: string): string {
   return path + separator + search.slice(1) + hash
 }
 
-function applyPrerenderHints (event: ReturnType<typeof createRequestEvent>, response: Response): Response {
+function applyPrerenderHints (event: ReturnType<typeof createRequestEvent>, response: Response): void {
   const paths = (event.context as { nuxt?: { prerenderRoutes?: string[] } }).nuxt?.prerenderRoutes
-  if (!paths?.length) { return response }
+  if (!paths?.length) { return }
 
-  const target = mutableResponse(response)
-  target.headers.append(PRERENDER_HINTS_HEADER, paths.map(path => encodeURIComponent(path)).join(', '))
-  return target
+  response.headers.append(PRERENDER_HINTS_HEADER, paths.map(path => encodeURIComponent(path)).join(', '))
 }
 
 async function renderError (renderer: NuxtRenderer, request: Request, error: unknown, event: ReturnType<typeof createRequestEvent>, rules: ReturnType<MatchRouteRules>, context?: Record<string, unknown>): Promise<Response> {
@@ -325,11 +321,11 @@ async function renderError (renderer: NuxtRenderer, request: Request, error: unk
 function errorResponseHeaders (event: ReturnType<typeof createRequestEvent>, described: DescribedError, contentType: string, page?: Headers): Headers {
   const headers = new Headers(event.res.headers)
   if (page) {
-    const hadNoStore = /(?:^|,)\s*no-store(?=$|[=\s,])/i.test(headers.get('cache-control') || '')
+    const hadNoStore = hasNoStore(headers.get('cache-control'))
     const previousVary = headers.get('vary')
     keepResponseHeaders({ res: { headers }, [SESSIONS]: (event as { [SESSIONS]?: unknown })[SESSIONS] }, { headers: page })
     mergeHeaders(headers, page)
-    if (hadNoStore && !/(?:^|,)\s*no-store(?=$|[=\s,])/i.test(headers.get('cache-control') || '')) {
+    if (hadNoStore && !hasNoStore(headers.get('cache-control'))) {
       headers.set('cache-control', 'no-store')
     }
     if (previousVary) { appendVary(headers, previousVary) }

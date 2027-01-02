@@ -8,11 +8,11 @@ import type { SerializedErrorCause } from '#app/types'
 import { serverFetch } from 'nitro'
 
 import { appendVary, isJsonRequest } from 'nuxt/internal/renderer/error'
-import { SESSIONS, keepDocumentDirectives, usesSession } from 'nuxt/internal/renderer/headers'
+import { SESSIONS, hasNoStore, keepDocumentDirectives, removeCookies, usesSession } from 'nuxt/internal/renderer/headers'
 import { NUXT_ERROR_SIGNATURE, errorPageQuery, toJSONErrorBody } from '#internal/nuxt/host'
 import type { SSRErrorInput } from '../host/nuxt4'
 import { NUXT_INLINE_ERROR_RENDERING } from 'nuxt/internal/renderer-config'
-import { removeCookies, withBaseURL } from '../utils/base'
+import { withBaseURL } from '../utils/base'
 import { applyPrerenderHints } from '../utils/prerender'
 import { arrivalRequest } from '../utils/arrival-request'
 import { errorCacheControl, ruleCacheControl } from '../utils/cache-control'
@@ -202,12 +202,12 @@ async function renderError (...[_error, event, { defaultHandler }]: Parameters<N
   const previousCsp = new Map(
     ['content-security-policy', 'content-security-policy-report-only'].map(name => [name, headers.get(name)] as const),
   )
-  const hadNoStore = /(?:^|,)\s*no-store(?=$|[=\s,])/i.test(headers.get('cache-control') || '')
+  const hadNoStore = hasNoStore(headers.get('cache-control'))
   // drop earlier staged cookies for the same scope so the error page's writes win
   removeCookies(headers, res.headers)
   const mergedCookies = new Set(headers.getSetCookie())
   mergeHeaders(headers, res.headers, mergedCookies, IGNORED_PAGE_HEADERS)
-  if (hadNoStore && !/(?:^|,)\s*no-store(?=$|[=\s,])/i.test(headers.get('cache-control') || '')) {
+  if (hadNoStore && !hasNoStore(headers.get('cache-control'))) {
     headers.set('cache-control', 'no-store')
   }
   // the scripts of the page have the nonce or hashes of its own policy

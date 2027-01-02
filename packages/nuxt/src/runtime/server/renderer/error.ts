@@ -205,7 +205,7 @@ export function appendVary (headers: Headers, value: string): void {
     headers.set('vary', '*')
     return
   }
-  const merged = existing.slice()
+  const merged = [...new Set(existing)]
   for (const token of incoming) {
     if (!merged.includes(token)) {
       merged.push(token)

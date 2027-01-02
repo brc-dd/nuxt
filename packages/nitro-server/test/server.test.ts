@@ -351,7 +351,15 @@ describe('session helpers given an h3 v1 event', () => {
         status: 401,
         headers: { 'set-cookie': 'nuxt-session=; Max-Age=0; Path=/; HttpOnly; Secure; SameSite=Lax' },
       }))
+      // the cookie of the `Response` is the one `clearSession` wrote before the session was written again
+      app.get('/again', async (event) => {
+        await delegate.clearSession(event as never, config)
+        await delegate.updateSession(event as never, config, { user: 'daniel' })
+        return new Response('denied', { headers: { 'set-cookie': 'nuxt-session=; Max-Age=0; Path=/; HttpOnly; Secure; SameSite=Lax' } })
+      })
     })
+
+    expect((await app.request('/again')).headers.getSetCookie()).toEqual([expect.stringMatching(/^nuxt-session=;.*Max-Age=0/)])
 
     const response = await app.request('/signout')
     expect(response.status).toBe(401)
@@ -438,20 +446,6 @@ describe('session helpers given an h3 v1 event', () => {
     expect(session.data).toEqual({ user: 'daniel', theme: 'dark' })
   })
 
-  it('keeps a session cleared when the request is replaced by one that has its cookie', async () => {
-    const delegate = await import('../src/runtime/server')
-    const config = { password: 'x'.repeat(32) }
-    const first = new H3Event(new Request('http://127.0.0.1/'))
-    await delegate.updateSession(first, config, { user: 'daniel' })
-    const headers = { cookie: first.res.headers.getSetCookie()[0]!.split(';')[0]! }
-
-    const event = new H3Event(new Request('http://127.0.0.1/', { headers }))
-    await delegate.clearSession(event, config)
-    ;(event as { req: Request }).req = new Request('http://127.0.0.1/', { headers })
-    expect((await delegate.getSession(event, config)).data).toEqual({})
-    expect(event.res.headers.getSetCookie()).toEqual([expect.stringContaining('Max-Age=0')])
-  })
-
   it('gives a handler the session as middleware left it once the request body is buffered', async () => {
     const delegate = await import('../src/runtime/server')
     const config = { password: 'x'.repeat(32) }
@@ -517,6 +511,35 @@ describe('session helpers in a cached route', () => {
     expect((await read(alice)).data).toEqual({ user: 'alice' })
     expect((await read(bob)).data).toEqual({ user: 'bob' })
     expect((await read()).data).toEqual({})
+  })
+
+  it('does not store what a cached route responds with once it writes a session, and sends it private', async () => {
+    const { defineHandler, updateSession } = await import('../src/runtime/server')
+    const { default: plugin } = await import('../src/runtime/plugins/error-cache-control')
+    const hooks: Record<string, ((...args: any[]) => unknown)[]> = {}
+    plugin({ hooks: { hook: (name: string, fn: (...args: any[]) => unknown) => { (hooks[name] ||= []).push(fn) } } } as never)
+    const app = new H3({
+      onRequest: (event) => {
+        for (const fn of hooks.request || []) { fn(event) }
+      },
+      onResponse: (response, event) => {
+        for (const fn of hooks.response || []) { fn(response, event) }
+      },
+    })
+    let calls = 0
+    app.use(routeRules({ '/cached': { cache: { maxAge: 60 } } }, { handlers: { cache } }))
+    app.get('/cached', defineHandler(async (event) => {
+      calls++
+      return (await updateSession(event, { password: 'x'.repeat(32) }, { user: 'alice' })).data
+    }) as never)
+
+    for (const visitor of [1, 2]) {
+      const response = await app.fetch(new Request('http://localhost/cached'))
+      expect(response.headers.getSetCookie()).toHaveLength(1)
+      expect(response.headers.get('cache-control')).toBe('private')
+      expect(response.headers.get('vary')).toBe('cookie')
+      expect(calls).toBe(visitor)
+    }
   })
 
   it('caches a route keyed on its cookie and does not overwrite a visitor cookie on an unkeyed cached route', async () => {

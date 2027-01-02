@@ -9,11 +9,11 @@ import type { SerializedErrorCause } from '#app/types'
 import { useNitroApp, useRuntimeConfig } from 'nitropack/runtime'
 import { NUXT_INLINE_ERROR_RENDERING } from 'nuxt/internal/renderer-config'
 import { SSR_ERROR_PARAM, encodeSSRError } from 'nuxt/internal/renderer/error'
-import { SESSIONS, keepDocumentDirectives, usesSession } from 'nuxt/internal/renderer/headers'
+import { SESSIONS, keepDocumentDirectives, removeCookies, usesSession } from 'nuxt/internal/renderer/headers'
 import type { SSRErrorInput } from 'nuxt/internal/renderer/error'
 import { getServedBaseURL } from '../utils/base-url'
 import { isJsonRequest } from '../utils/error'
-import { getFetchedRequestContext } from '../utils/event'
+import { NodeResponseHeaders, getFetchedRequestContext } from '../utils/event'
 import { applyPrerenderHints } from '../utils/prerender'
 import { errorCacheControl, ownCacheControl, ruleCacheControl, setErrorCacheControl } from '../utils/cache-control'
 
@@ -163,7 +163,7 @@ export default <NitroErrorHandler> async function errorhandler (error, event, { 
   }
 
   let html = await res.text()
-  dropReplacedCookies(event, res.headers.getSetCookie())
+  removeCookies(new NodeResponseHeaders(event.node.res) as unknown as Headers, res.headers)
   for (const [header, value] of res.headers.entries()) {
     if (header === ERROR_PAGE_HEADER) { continue }
     // the error page's `cache-control` applies when neither the response nor its route rule has one
@@ -241,27 +241,13 @@ function toJSONErrorBody (error: { message: string, data?: unknown, unhandled?: 
 function setErrorHeaders (event: H3Event, error: { headers?: unknown, unhandled?: boolean }): void {
   if (error.unhandled || !error.headers) { return }
   const headers = new Headers(error.headers as HeadersInit)
-  dropReplacedCookies(event, headers.getSetCookie())
+  removeCookies(new NodeResponseHeaders(event.node.res) as unknown as Headers, headers)
   for (const [name, value] of headers) {
     if (name === 'set-cookie') {
       appendResponseHeader(event, name, value)
     } else {
       setResponseHeader(event, name, value)
     }
-  }
-}
-
-/** Drop earlier staged cookies for the same scope so newer cookies win without sending stale ones. */
-function dropReplacedCookies (event: H3Event, incoming: string[]): void {
-  if (!incoming.length) { return }
-  const replaced = new Set(incoming.map(cookieKey))
-  const existing = event.node.res.getHeader('set-cookie')
-  const kept = (Array.isArray(existing) ? existing.map(String) : existing === undefined ? [] : [String(existing)])
-    .filter(cookie => !replaced.has(cookieKey(cookie)))
-  if (kept.length) {
-    event.node.res.setHeader('set-cookie', kept)
-  } else {
-    event.node.res.removeHeader('set-cookie')
   }
 }
 
@@ -301,26 +287,4 @@ function appendVary (event: H3Event, value: string): void {
 function parseVary (value: number | string | string[] | undefined): string[] {
   const tokens = Array.isArray(value) ? value : typeof value === 'string' ? value.split(',') : []
   return tokens.map(token => token.trim().toLowerCase()).filter(Boolean)
-}
-
-function cookieKey (cookie: string): string {
-  const [pair, ...attrs] = cookie.split(';')
-  let domain = ''
-  let path = ''
-  let partitioned = ''
-  for (const attr of attrs) {
-    const eq = attr.indexOf('=')
-    if (eq === -1) {
-      if (attr.trim().toLowerCase() === 'partitioned') { partitioned = '1' }
-      continue
-    }
-    const key = attr.slice(0, eq).trim().toLowerCase()
-    const value = attr.slice(eq + 1).trim()
-    if (key === 'domain' && value) {
-      domain = value.replace(/^\./, '').toLowerCase()
-    } else if (key === 'path' && value.startsWith('/')) {
-      path = value
-    }
-  }
-  return `${pair!.split('=', 1)[0]!.trim()}\0${domain}\0${path}\0${partitioned}`
 }
