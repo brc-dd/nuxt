@@ -3,6 +3,7 @@ declare module '#internal/nuxt/nitro-config.mjs'
 declare module '#internal/nuxt/route-rules.mjs' {
   export const normalizeRouteRulePath: (path: string) => string
   export const normalizeRouteRuleHandlerPath: (path: string) => string
+  export const resolveRoutePathDotSegments: (path: string) => string
   export const routePathReadings: (path: string) => string[]
   export const matchRouteRuleKeys: (path: string) => Array<{ rank: number, data: string }>
   export const matchPayloadRouteRuleKeys: (path: string) => Array<{ rank: number, data: string }>

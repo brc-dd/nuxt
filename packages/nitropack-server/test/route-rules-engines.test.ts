@@ -20,7 +20,7 @@ beforeEach(() => {
 })
 afterEach(() => {
   logs.restore()
-  logs.expectOnly([/^\[NUXT_B7022\]/m])
+  logs.expectOnly([/^\[NUXT_B7022\]/m, /^\[h3\] rules:/m])
 })
 
 const state = vi.hoisted(() => ({
@@ -42,7 +42,7 @@ vi.mock('#internal/nuxt/route-rules.mjs', async () => {
   let compiled: { routeRules: unknown, fold: boolean, runtime: any } | undefined
   const runtime = () => {
     if (compiled?.routeRules !== state.routeRules || compiled.fold !== state.fold) {
-      const code = `${genServerRouteRulesCode(state.routeRules, state.fold)}\nreturn { normalizePath, normalizeHandlerPath, routePathReadings, matchRouteRuleKeys, matchPayloadRouteRuleKeys }`
+      const code = `${genServerRouteRulesCode(state.routeRules, state.fold)}\nreturn { normalizePath, normalizeHandlerPath, resolveRoutePathDotSegments, routePathReadings, matchRouteRuleKeys, matchPayloadRouteRuleKeys }`
       compiled = { routeRules: state.routeRules, fold: state.fold, runtime: new Function(code)() }
     }
     return compiled.runtime
@@ -50,11 +50,19 @@ vi.mock('#internal/nuxt/route-rules.mjs', async () => {
   return {
     normalizeRouteRulePath: (path: string) => runtime().normalizePath(path),
     normalizeRouteRuleHandlerPath: (path: string) => runtime().normalizeHandlerPath(path),
+    resolveRoutePathDotSegments: (path: string) => runtime().resolveRoutePathDotSegments(path),
     routePathReadings: (path: string) => runtime().routePathReadings(path),
     matchRouteRuleKeys: (path: string) => runtime().matchRouteRuleKeys(path),
     matchPayloadRouteRuleKeys: (path: string) => runtime().matchPayloadRouteRuleKeys(path),
   }
 })
+
+/** Whether a key matches the same paths on Nitro v3, which reads `*` as several segments and rejects repeated param names. */
+function isPortableKey (key: string) {
+  const segments = key.split('/')
+  const params = segments.filter(segment => segment.startsWith(':'))
+  return !segments.includes('*') && new Set(params).size === params.length
+}
 
 function buildRouteRules (routeRules: Record<string, Record<string, any>>, path: string) {
   const routes = Object.entries(routeRules).map(([route, data]) => ({ route, method: '', data }))
@@ -201,6 +209,31 @@ describe('route rule matching engines', () => {
       }
     }), { numRuns: 300, examples: middlewareRouteRulesExamples })
   })
+
+  it('resolve the headers Nitro v3 does for a path as written', async () => {
+    // typed here, as the types of Nitro v3 conflict with those of nitropack
+    const routingModule: string = '../../nitro-server/test/routing-module.ts'
+    const { loadRouting } = await import(/* @vite-ignore */ routingModule) as { loadRouting: (routeRules: object) => Promise<{ getWrittenHeaders: (method: string, path: string) => Record<string, string> }> }
+    const server = await import('../src/runtime/utils/route-rules.ts')
+    const keys = routeRulesArbitrary.map(routeRules => Object.keys(routeRules)).filter(keys => keys.every(isPortableKey))
+    const header = fc.constantFrom('x-a', 'x-b')
+    const headerRules = keys.chain(keys => fc.array(fc.uniqueArray(header), { minLength: keys.length, maxLength: keys.length })
+      .map(names => Object.fromEntries(keys.map((key, i) => [key, names[i]!.length ? { headers: Object.fromEntries(names[i]!.map(name => [name, key])) } : {}])) as Record<string, Record<string, any>>))
+    const path = fc.array(fc.tuple(fc.constantFrom('/', '%2F', '%2f'), fc.constantFrom('a', 'b', 'B', '%61', '..')), { minLength: 2, maxLength: 5 })
+      .map(parts => new URL(parts.map(([separator, text], i) => (i ? separator : '/') + text).join(''), 'http://nuxt').pathname)
+    await fc.assert(fc.asyncProperty(headerRules, fc.array(path, { minLength: 1, maxLength: 5 }), async (routeRules, paths) => {
+      const runtimeRouteRules = { ...routeRules }
+      unifyDynamicRouteRuleSegments(runtimeRouteRules, true)
+      Object.assign(state, { fold: true, routeRules, runtimeRouteRules })
+      const { getWrittenHeaders } = await loadRouting(routeRules)
+      for (const path of paths) {
+        const headers = server.matchRouteRules(path).headers ?? {}
+        const written = getWrittenHeaders('GET', path)
+        // a path with dot segments also takes the headers only the path they resolve to matches
+        expect(path.includes('..') ? { ...headers, ...written } : written, path).toEqual(headers)
+      }
+    }), { numRuns: 300 })
+  }, 60_000)
 
   it('resolve rules for every spelling of a path that are no weaker than those of the path', async () => {
     const server = await import('../src/runtime/utils/route-rules.ts')

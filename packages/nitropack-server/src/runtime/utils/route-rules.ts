@@ -8,7 +8,7 @@ import { NUXT_NO_SSR } from 'nuxt/internal/renderer-config'
 import { PAYLOAD_REQUESTS, resolvePayloadRequest } from 'nuxt/internal/renderer/payload-request'
 import { matchesOtherRules, withoutSharedCaching } from 'nuxt/internal/renderer/route-rule-readings'
 
-import { matchPayloadRouteRuleKeys, matchRouteRuleKeys, normalizeRouteRuleHandlerPath, normalizeRouteRulePath, routePathReadings, serverHandlerRoutes } from '#internal/nuxt/route-rules.mjs'
+import { matchPayloadRouteRuleKeys, matchRouteRuleKeys, normalizeRouteRuleHandlerPath, normalizeRouteRulePath, resolveRoutePathDotSegments, routePathReadings, serverHandlerRoutes } from '#internal/nuxt/route-rules.mjs'
 import { getServedBaseURL } from './base-url'
 import { decodeEventPath, encodeEventPath } from './event'
 
@@ -29,8 +29,9 @@ function readRouteRules (path: string, match: (path: string) => RankedKey[]): Ro
   const asWritten = paths.map(reading => match(normalizeRouteRuleHandlerPath(reading)))
   const readings = [...resolved, ...asWritten]
   const routed = asWritten[0]!
+  const written = new Set([...asWritten, ...routePathReadings(resolveRoutePathDotSegments(path)).map(reading => match(normalizeRouteRuleHandlerPath(reading)))].flat())
   return {
-    rules: merge([...new Set(readings.flat())].sort((a, b) => a.rank - b.rank)),
+    rules: merge([...new Set(readings.flat())].sort((a, b) => Number(written.has(a)) - Number(written.has(b)) || a.rank - b.rank)),
     readings: readings.map(merge),
     ambiguous: matchesOtherRules(routed, readings),
   }
@@ -82,7 +83,8 @@ function isRendererRequest (method: string, path: string): boolean | undefined {
 /**
  * Resolve the route rules for a path without the base URL, ignoring any query. Keys and path are decoded,
  * and case-folded unless routing is `sensitive`. A path with dot segments matches the rules
- * for it both with them resolved and as written, which is how h3 routes it to a handler.
+ * for it both with them resolved and as written, which is how h3 routes it to a handler. The
+ * rules for the path as written take precedence.
  * The payload of a page route matches the rules of that route, with those of `_payload.json` rules
  * for it merged over the rules of the same pattern. A payload URL spelled otherwise also
  * matches the rules for it as a page, without caching and with a `private, no-store`

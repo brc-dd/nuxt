@@ -34,13 +34,14 @@ vi.mock('#internal/nuxt/route-rules.mjs', async () => {
     const key = JSON.stringify([state.routeRules, state.fold, state.generatedPayloadKeys, state.dynamicPayloadKeys])
     if (!compiled.has(key)) {
       const code = genServerRouteRulesCode(state.routeRules, state.fold, state.generatedPayloadKeys, state.dynamicPayloadKeys)
-      compiled.set(key, new Function(`${code}\nreturn { normalizePath, normalizeHandlerPath, routePathReadings, matchRouteRuleKeys, matchPayloadRouteRuleKeys }`)())
+      compiled.set(key, new Function(`${code}\nreturn { normalizePath, normalizeHandlerPath, resolveRoutePathDotSegments, routePathReadings, matchRouteRuleKeys, matchPayloadRouteRuleKeys }`)())
     }
     return compiled.get(key)
   }
   return {
     normalizeRouteRulePath: (path: string) => runtime().normalizePath(path),
     normalizeRouteRuleHandlerPath: (path: string) => runtime().normalizeHandlerPath(path),
+    resolveRoutePathDotSegments: (path: string) => runtime().resolveRoutePathDotSegments(path),
     routePathReadings: (path: string) => runtime().routePathReadings(path),
     matchRouteRuleKeys: (path: string) => runtime().matchRouteRuleKeys(path),
     matchPayloadRouteRuleKeys: (path: string) => runtime().matchPayloadRouteRuleKeys(path),
@@ -587,6 +588,25 @@ describe('request route rules', () => {
       const rules = resolveRequestRouteRules(event(path))
       expect(rules, path).toMatchObject({ headers: { 'x-docs': '1' } })
       expect(resolveRequestRouteRules(event(`${path}/_payload.json`)), `${path}/_payload.json`).toEqual(rules)
+    }
+  })
+
+  it('keeps the order of rules for a request path with encoded slashes', async () => {
+    const { resolveRequestRouteRules } = await load({
+      routeRules: {
+        '/h/**': { headers: { 'x-rule': 'h' } },
+        '/h/:section/:id': { headers: { 'x-rule': 'h-detail' } },
+        '/o/**': { headers: { 'x-rule': 'o' } },
+        '/o/a/:id': { headers: { 'x-rule': 'o-id' } },
+        '/o/a/b': { headers: { 'x-rule': 'o-b' } },
+        '/p/**': { headers: { 'x-rule': 'p' } },
+        '/p/:id': { headers: { 'x-rule': 'p-id' } },
+        '/p/a/**': { headers: { 'x-other': 'p-a' } },
+      },
+    })
+    expect(resolveRequestRouteRules(event('/p/a%2Fb'))).toEqual({ headers: { 'x-rule': 'p-id', 'x-other': 'p-a' } })
+    for (const [path, rule] of [['/h/a/b', 'h-detail'], ['/h/a%2Fb', 'h-detail'], ['/h/a/x/..%2Fb', 'h'], ['/o/a%2Fb', 'o-b'], ['/o/a/x%2F..%2Fb', 'o-id']] as const) {
+      expect(resolveRequestRouteRules(event(path)), path).toEqual({ headers: { 'x-rule': rule } })
     }
   })
 

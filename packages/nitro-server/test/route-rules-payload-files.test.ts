@@ -19,6 +19,7 @@ vi.mock('nitro/app', async () => {
 vi.mock('#nitro/virtual/routing', () => ({
   setPayloadPageResolver: (resolver: (method: string, path: string) => string | undefined) => state.routing!.setPayloadPageResolver(resolver),
   getServedRouteRules: (method: string, path: string) => state.routing!.getServedRouteRules(method, path),
+  getWrittenHeaders: (method: string, path: string) => state.routing!.getWrittenHeaders(method, path),
   getServedReadingRouteRules: (...args: Parameters<RoutingModule['getServedReadingRouteRules']>) => state.routing!.getServedReadingRouteRules(...args),
 }))
 vi.mock('#internal/nuxt/host', async () => {

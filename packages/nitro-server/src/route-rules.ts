@@ -1,5 +1,5 @@
 import { pathToFileURL } from 'node:url'
-import { assertCaseIndependentRouteRuleKey, bundlerDiagnostics, createNormalizedRouteRulesRouter, dynamicGeneratedPayloadKeys, foldRouteCase, foldRouteRulePath, foldRouteRulePattern, normalizeRouteRuleLookupPath, normalizeRouteRules, routePathReadings, toPayloadPageRouteRuleKey } from '@nuxt/kit/internal'
+import { assertCaseIndependentRouteRuleKey, bundlerDiagnostics, createNormalizedRouteRulesRouter, decodeRoutePath, dynamicGeneratedPayloadKeys, encodeRoutePath, foldRouteCase, foldRouteRulePath, foldRouteRulePattern, normalizeRouteRuleLookupPath, normalizeRouteRules, parseRouteRulesRoute, routePathReadings, toPayloadPageRouteRuleKey } from '@nuxt/kit/internal'
 import { defu } from 'defu'
 import { resolveModulePath } from 'exsolve'
 import { routeNodeKeys } from 'rou3'
@@ -64,6 +64,34 @@ function foldRouteRules (routeRules: NitroConfig['routeRules']): RouteRules {
 function withFoldedRules (routeRules: RouteRules): RouteRules {
   const folded = foldRouteRules(routeRules)
   return Object.fromEntries(Object.keys(routeRules).map(key => [key, folded[foldRouteRulePattern(key)]])) as RouteRules
+}
+
+const READING_HEADER_RE = /^(?:cache-control$|access-control-)/i
+
+/**
+ * The headers of a rule by lower-case name, apart from those every reading of a path has to agree on,
+ * or `false` for a rule that turns the headers of less specific rules off.
+ */
+function getWrittenRuleHeaders (rules: Record<string, any>): Record<string, unknown> | false | undefined {
+  if (rules.headers === false) { return false }
+  const headers = Object.entries(rules.headers || {}).filter(([name, value]) => value !== undefined && !READING_HEADER_RE.test(name))
+  return headers.length ? Object.fromEntries(headers.map(([name, value]) => [name.toLowerCase(), value])) : undefined
+}
+
+/** A `Map` from each method to a matcher of the headers of `routeRules`, ranked among all rules, or `undefined` when none sets headers. */
+function compileHeaderMatchers (routeRules: RouteRules, baseURL: string, fold: boolean): string | undefined {
+  const routes = Object.entries(routeRules).map(([route, data]) => ({ route, data: (data || {}) as Record<string, any> }))
+  if (!routes.some(({ data }) => getWrittenRuleHeaders(data))) { return }
+  const methods = new Set(['', ...routes.map(route => parseRouteRulesRoute(route).method)])
+  if (methods.has('GET')) { methods.add('HEAD') }
+  const matchers = [...methods].map((method) => {
+    const matcher = createNormalizedRouteRulesRouter(routes, baseURL, fold, undefined, method).compileToString({
+      filter: data => getWrittenRuleHeaders(data) !== undefined,
+      serialize: data => JSON.stringify(getWrittenRuleHeaders(data)),
+    })
+    return `[${JSON.stringify(method)}, ${matcher}]`
+  })
+  return `new Map([${matchers.join(', ')}])`
 }
 
 function isObject (value: unknown): value is Record<string, unknown> {
@@ -174,6 +202,8 @@ export interface RouteRulesRoutingOptions {
  * resolves to as written, then those h3 applies to a request for each reading it matches
  * (`alternatePathReadings`) and for each other {@link routePathReadings}, which the app's route
  * rules matcher reads, or those its `serve` argument returns for a request for each of them.
+ * `getWrittenHeaders` resolves the headers of the rules that any of the {@link routePathReadings}
+ * matches with its dot segments as written, the most specific rule taking precedence.
  */
 export function routeRulesRoutingPlugin (getNitro: () => Nitro, options: RouteRulesRoutingOptions) {
   return {
@@ -199,6 +229,7 @@ export function routeRulesRoutingPlugin (getNitro: () => Nitro, options: RouteRu
           handlersImportName: '__nuxtRuleHandlers__',
           preMerge: true,
         }
+        const headerMatchers = compileHeaderMatchers(rules, compileOptions.baseURL, options.fold)
         const lines = [
           code.replace(FIND_ROUTE_RULES_EXPORT, 'const findNitroRouteRules = '),
           compileHandlersImport(rules, compileOptions),
@@ -284,6 +315,22 @@ export function routeRulesRoutingPlugin (getNitro: () => Nitro, options: RouteRu
           `  return rules`,
           `}`,
           `export const getServedRouteRules = (method, path) => toServedRouteRules(findRouteRules(method, path))`,
+          ...headerMatchers
+            ? [
+                `const decodeRoutePath = ${decodeRoutePath.toString()}`,
+                `const encodeRoutePath = ${encodeRoutePath.toString()}`,
+                `const headerMatchers = ${headerMatchers}`,
+                `const payloadHeaderMatchers = ${payloadPageRules ? compileHeaderMatchers(payloadPageRules, compileOptions.baseURL, options.fold) ?? 'new Map([["", () => []]])' : 'headerMatchers'}`,
+                `const findHeaders = (method, path) => {`,
+                `  const payload = ${payloadRequests === 'never' ? 'undefined' : 'findPayloadRequest(method, path)'}`,
+                `  const matchers = payload && !payload.shared ? payloadHeaderMatchers : headerMatchers`,
+                `  const decoded = decodeRoutePath(payload && !payload.shared ? payload.page : path)`,
+                `  return (matchers.get(method) || matchers.get(''))('', encodeRoutePath(${options.fold ? 'foldRouteCase(decoded)' : 'decoded'}))`,
+                `}`,
+                `export const getWrittenHeaders = (method, path) => [...new Set(__nuxtRoutePathReadings__(path).flatMap(reading => findHeaders(method, reading)))]`,
+                `  .sort((a, b) => a.rank - b.rank).reduce((headers, { data }) => data ? { ...headers, ...data } : {}, {})`,
+              ]
+            : [`export const getWrittenHeaders = () => ({})`],
           `let matchRouteRules`,
           `export const getServedReadingRouteRules = (method, path, serve) => {`,
           `  const readings = [path, ...(__nuxtAlternatePathReadings__(path) ?? [])]`,

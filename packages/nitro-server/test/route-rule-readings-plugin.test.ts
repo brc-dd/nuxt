@@ -1,7 +1,7 @@
 import { beforeAll, describe, expect, it, vi } from 'vitest'
 import { createHooks } from 'hookable'
 import { createMatcherFromFind } from 'h3/rules'
-import { mockEvent } from 'nitro/h3'
+import { H3, HTTPError, composeMiddleware, mockEvent } from 'nitro/h3'
 import type { NitroApp } from 'nitro/types'
 
 import { getReadingRouteRules, getServedRouteRules } from '../src/runtime/utils/route-rule-readings.ts'
@@ -17,6 +17,7 @@ vi.mock('nitro/app', async () => {
 })
 vi.mock('#nitro/virtual/routing', () => ({
   getServedRouteRules: (method: string, path: string) => state.routing!.getServedRouteRules(method, path),
+  getWrittenHeaders: (method: string, path: string) => state.routing!.getWrittenHeaders(method, path),
   getServedReadingRouteRules: (...args: Parameters<RoutingModule['getServedReadingRouteRules']>) => state.routing!.getServedReadingRouteRules(...args),
 }))
 
@@ -36,6 +37,9 @@ const routeRules: Record<string, Record<string, any>> = {
   '/api/:id': { headers: { 'access-control-allow-origin': 'https://b.example', 'x-rule': 'api-detail' } },
   '/c/**': { headers: { 'cache-control': 'private, no-store', 'access-control-allow-origin': 'https://a.example' } },
   '/c/:id': { swr: 600, headers: { 'cache-control': 'public, max-age=600', 'access-control-allow-origin': '*' } },
+  '/o/**': { headers: { 'x-rule': 'o', 'x-other': 'o' } },
+  '/o/a/:id': { headers: { 'x-rule': 'o-id', 'x-other': 'o-id' } },
+  '/o/a/b': { headers: { 'x-rule': 'o-b', 'x-other': 'o' } },
   '/same/**': { headers: { 'cache-control': 'public, max-age=60', 'x-rule': 'same' } },
   '/same/:section/:id': { headers: { 'cache-control': 'public, max-age=60', 'x-rule': 'same-detail' } },
   '/m/**': { swr: 600 },
@@ -78,7 +82,15 @@ describe('route rule readings plugin', () => {
     for (const path of ['/h/a%2Fb', '/h/a//b', '/h//a/b', '/h/a/x/..%2Fb']) {
       const { response } = await respond(path)
       expect(response.headers.get('cache-control'), path).toBe('private, no-store')
-      expect(response.headers.get('x-rule'), path).toBe('h-detail')
+      expect(response.headers.get('x-rule'), path).toBe(path.includes('..') ? 'h' : 'h-detail')
+    }
+  })
+
+  it('sends the headers of the most specific rule for a path as written', async () => {
+    for (const [path, rule] of [['/o/a/b', 'o-b'], ['/o/a%2Fb', 'o-b'], ['/o/a/x%2F..%2Fb', 'o-id']] as const) {
+      const { response } = await respond(path)
+      expect(response.headers.get('x-rule'), path).toBe(rule)
+      expect(response.headers.get('x-other'), path).toBe(rule === 'o-b' ? 'o' : rule)
     }
   })
 
@@ -142,5 +154,100 @@ describe('route rule readings plugin', () => {
     for (const path of ['/h/a/b', '/h/a', '/h/a%2F', '/api/a', '/other//a', '/e/%C3%A9', '/e/a%20b']) {
       expect(getReadingRouteRules((await respond(path)).context), path).toBeUndefined()
     }
+  })
+})
+
+describe('header rules for a path with encoded slashes', () => {
+  const orderRules: Record<string, Record<string, any>> = {
+    '/h/**': { headers: { 'x-rule': 'h' } },
+    '/h/a/:id': { headers: { 'x-rule': 'h-a-id' } },
+    '/h/a/b': { headers: { 'x-rule': 'h-a-b' } },
+    '/p/**': { headers: { 'x-rule': 'p' } },
+    '/p/:id': { headers: { 'x-rule': 'p-id' } },
+    '/p/a/**': { headers: { 'x-other': 'p-a' } },
+    '/m/**': { headers: { 'x-rule': 'm' } },
+    'GET /m/:id': { headers: { 'x-rule': 'm-get' } },
+    'POST /m/a/**': { headers: { 'x-other': 'm-post' } },
+  }
+
+  async function createApp (...args: Parameters<typeof loadRouting>) {
+    state.routing = await loadRouting(...args)
+    const appHooks = createHooks<Record<string, (...args: any[]) => void>>()
+    const h3 = new H3({
+      silent: true,
+      onRequest: event => appHooks.callHook('request', event),
+      onResponse: (response, event) => appHooks.callHook('response', response, event),
+    })
+    h3.use((event, next) => {
+      const { routeRules, routeRuleMiddleware } = createMatcherFromFind(state.routing!.findRouteRules)(event.req.method, event.url.pathname)
+      event.context.routeRules = routeRules
+      return composeMiddleware(routeRuleMiddleware)(event, next)
+    })
+    h3.all('/**', (event) => {
+      if (event.url.searchParams.has('error')) {
+        throw new HTTPError({ status: 400, headers: event.url.searchParams.has('own') ? { 'x-other': 'own' } : {} })
+      }
+      return 'ok'
+    })
+    ;(plugin as (app: NitroApp) => void)({ hooks: appHooks, h3 } as unknown as NitroApp)
+    return async (path: string, method = 'GET') => {
+      const { headers } = await h3.request(path, { method })
+      return [headers.get('x-rule'), headers.get('x-other')]
+    }
+  }
+
+  it('come from the most specific rule any reading of the path as written matches', async () => {
+    for (const [baseURL, base] of [['/', ''], ['/base/', '/base']] as const) {
+      const request = await createApp(orderRules, baseURL)
+      expect(await request(`${base}/h/a/b`)).toEqual(['h-a-b', null])
+      expect(await request(`${base}/h/a%2Fb`)).toEqual(['h-a-b', null])
+      expect(await request(`${base}/h/a/x%2F..%2Fb`)).toEqual(['h-a-id', null])
+      expect(await request(`${base}/p/a`)).toEqual(['p-id', 'p-a'])
+      for (const path of ['/p/a%2Fb', '/P/A%2fb', '/p/%61%2Fb']) {
+        expect(await request(base + path), path).toEqual(['p-id', 'p-a'])
+      }
+    }
+  })
+
+  it('are sent with an error, apart from those it sets itself', async () => {
+    const request = await createApp(orderRules)
+    for (const path of ['/p/a', '/p/a%2Fb']) {
+      expect(await request(`${path}?error`), path).toEqual(['p-id', 'p-a'])
+      expect(await request(`${path}?error&own`), path).toEqual(['p-id', 'own'])
+    }
+  })
+
+  it('only match the casing of the path with `sensitive` routing', async () => {
+    const request = await createApp(orderRules, '/', { fold: false })
+    expect(await request('/p/a%2Fb')).toEqual(['p-id', 'p-a'])
+    expect(await request('/p/A%2Fb')).toEqual(['p-id', null])
+  })
+
+  it('come from the rules for the method of the request', async () => {
+    const request = await createApp(orderRules)
+    expect(await request('/m/a%2Fb')).toEqual(['m-get', null])
+    expect(await request('/m/a%2Fb', 'HEAD')).toEqual(['m-get', null])
+    expect(await request('/m/a%2Fb', 'POST')).toEqual(['m', 'm-post'])
+    expect(await request('/m/a%2Fb', 'PUT')).toEqual(['m', null])
+  })
+
+  it('come from the rules of the page for its payload', async () => {
+    const request = await createApp({ ...orderRules, '/p/:id/_payload.json': { headers: { 'x-rule': 'p-id-payload' } } })
+    state.routing!.setPayloadPageResolver((_method, path) => path.replace(/\/_payload\.json$/, ''))
+    expect(await request('/h/a/x%2F..%2Fb/_payload.json')).toEqual(['h-a-id', null])
+    expect(await request('/p/a%2Fb/_payload.json')).toEqual(['p-id-payload', 'p-a'])
+    expect(await request('/p/a%2Fb')).toEqual(['p-id', 'p-a'])
+  })
+
+  it('are left out of a payload whose rules turn off the only headers', async () => {
+    const { getWrittenHeaders, setPayloadPageResolver } = await loadRouting({ '/p/:id': { headers: { 'x-rule': 'p-id' } }, '/p/:id/_payload.json': { headers: false } })
+    setPayloadPageResolver((_method, path) => path.replace(/\/_payload\.json$/, ''))
+    expect(getWrittenHeaders('GET', '/p/a')).toEqual({ 'x-rule': 'p-id' })
+    expect(getWrittenHeaders('GET', '/p/a/_payload.json')).toEqual({})
+  })
+
+  it('are not matched separately when no rule sets any', async () => {
+    const { getWrittenHeaders } = await loadRouting({ '/p/**': { swr: 60 }, '/assets/**': { headers: { 'cache-control': 'public' } } })
+    expect(getWrittenHeaders.toString()).toBe('() => ({})')
   })
 })

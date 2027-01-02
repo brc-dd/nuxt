@@ -132,7 +132,7 @@ export function getRouteRulesModule (nuxt: Nuxt, nitro: Nitro): string {
     genServerRouteRulesCode(nitro.options.routeRules, !nuxt.options.router.options.sensitive, nuxt.options._payloadRouteRuleKeys, nuxt.options._dynamicPayloadRouteRuleKeys),
     `export const normalizeRouteRulePath = normalizePath`,
     `export const normalizeRouteRuleHandlerPath = normalizeHandlerPath`,
-    `export { matchPayloadRouteRuleKeys, matchRouteRuleKeys, routePathReadings }`,
+    `export { matchPayloadRouteRuleKeys, matchRouteRuleKeys, resolveRoutePathDotSegments, routePathReadings }`,
   ].join('\n')
 }
 

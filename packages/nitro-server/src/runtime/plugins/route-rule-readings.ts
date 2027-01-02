@@ -1,7 +1,7 @@
 import { definePlugin } from 'nitro'
 import { getRouteRules } from 'nitro/app'
-import type { H3Event } from 'nitro/h3'
-import { getServedReadingRouteRules, getServedRouteRules } from '#nitro/virtual/routing'
+import type { H3Event, HTTPError } from 'nitro/h3'
+import { getServedReadingRouteRules, getServedRouteRules, getWrittenHeaders } from '#nitro/virtual/routing'
 import { readRuleHeader, withoutSharedCaching } from 'nuxt/internal/renderer/route-rule-readings'
 
 import { getReadingRouteRules, setReadingRouteRules, setServedRouteRules } from '../utils/route-rule-readings'
@@ -17,7 +17,9 @@ const directReadingRules = new WeakMap<RouteRules, RouteRules | null>()
  * is served with differ from those h3 applies, the request gets the rules {@link withoutSharedCaching} resolves,
  * with `cache-control: private, no-store` when a `cache` rule applies, and its response is sent
  * with their `cache-control` and `access-control-*` headers, and without the `access-control-*`
- * headers of a `cors` rule they leave out.
+ * headers of a `cors` rule they leave out. Any other header is replaced with the one
+ * {@link withWrittenHeaders} resolves as soon as h3 has set it, which leaves the headers an error handler
+ * or another `response` hook sets.
  */
 export default definePlugin((nitroApp) => {
   setServedRouteRules(nitroApp, getServedRouteRules)
@@ -28,6 +30,11 @@ export default definePlugin((nitroApp) => {
       setReadingRouteRules(context, rules)
     }
   })
+  // before the middleware that applies the rules, to run once h3 has set their headers
+  nitroApp.h3?.['~middleware'].unshift((event, next) => {
+    const rules = getReadingRouteRules(event.context)
+    return rules ? replaceAppliedHeaders(event, rules, next) : next()
+  })
   nitroApp.hooks?.hook('response', (response, event) => {
     const { context } = event as H3Event
     const rules = getReadingRouteRules(context)
@@ -37,7 +44,7 @@ export default definePlugin((nitroApp) => {
     for (const name of names) {
       const value = readRuleHeader(rules, name)
       const appliedValue = readRuleHeader(applied, name)
-      if (!AGREED_HEADER_RE.test(name) || value === appliedValue) { continue }
+      if (value === appliedValue || (!AGREED_HEADER_RE.test(name) && response.headers.get(name) !== appliedValue)) { continue }
       if (value !== undefined) {
         response.headers.set(name, value)
       } else if (response.headers.get(name) === appliedValue) {
@@ -53,6 +60,33 @@ export default definePlugin((nitroApp) => {
     }
   })
 })
+
+/** Replace the headers h3 set from its rules, on the response and in `context.routeRules`, with those of `rules`. */
+async function replaceAppliedHeaders (event: H3Event, rules: RouteRules, next: () => unknown): Promise<unknown> {
+  let outcome: unknown
+  try {
+    return outcome = await next()
+  } catch (error) {
+    outcome = error
+    throw error
+  } finally {
+    // h3 leaves the headers an `HTTPError` carries itself
+    const own = outcome instanceof Error && outcome.name === 'HTTPError' ? (outcome as HTTPError).headers : undefined
+    const applied = event.context.routeRules as RouteRules | undefined
+    const headers: Record<string, string> = { ...applied?.headers }
+    for (const key of Object.keys({ ...headers, ...rules.headers })) {
+      const name = key.toLowerCase()
+      const value = readRuleHeader(rules, name)
+      const appliedValue = applied && readRuleHeader(applied, name)
+      if (AGREED_HEADER_RE.test(name) || value === undefined || value === appliedValue) { continue }
+      for (const target of [event.res.headers, event.res.errHeaders]) {
+        if (appliedValue === undefined ? target === event.res.headers || !own?.has(name) : target.get(name) === appliedValue) { target.set(name, value) }
+      }
+      headers[key] = value
+    }
+    event.context.routeRules = { ...applied, headers }
+  }
+}
 
 /**
  * A reading spelled as the path is, up to the case and decoding of escapes other than those of
@@ -83,10 +117,19 @@ function resolveRules (method: string, path: string, cache: WeakMap<RouteRules, 
   let rules = cache.get(applied)
   if (rules === undefined) {
     const readings = getServedReadingRouteRules(method, path, serve)
-    rules = readings.every(reading => isSameRules(reading, applied)) ? null : withoutSharedCaching(applied, [...readings, applied], !!applied.cache)
+    rules = readings.every(reading => isSameRules(reading, applied))
+      ? null
+      : withWrittenHeaders(withoutSharedCaching(applied, [...readings, applied], !!applied.cache), getWrittenHeaders(method, path))
     cache.set(applied, rules)
   }
   return rules ?? undefined
+}
+
+/** `rules` with the headers in `written`, named in lower case, in place of its own. */
+function withWrittenHeaders (rules: RouteRules, written: Record<string, string>): RouteRules {
+  const headers = Object.entries({ ...rules.headers as Record<string, string> }).filter(([name]) => !(name.toLowerCase() in written))
+  headers.push(...Object.entries(written))
+  return headers.length ? { ...rules, headers: Object.fromEntries(headers) } : rules
 }
 
 function isSameRules (a: RouteRules, b: RouteRules): boolean {

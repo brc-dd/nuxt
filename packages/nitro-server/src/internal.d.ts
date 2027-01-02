@@ -31,6 +31,8 @@ declare module '#nitro/virtual/routing' {
   export const setPayloadPageResolver: (resolver: (method: string, path: string) => string | undefined) => void
   /** The rules a request path matches as written, without the alternate readings h3 merges in. */
   export const getServedRouteRules: (method: string, path: string) => import('h3/rules').ResolvedRouteRules
+  /** The headers, by lower-case name, of the rules any reading of a request path matches with its dot segments as written, apart from `cache-control` and `access-control-*`. */
+  export const getWrittenHeaders: (method: string, path: string) => Record<string, string>
   /**
    * The rules each reading of a request path resolves to on its own, the path as written first.
    * With `serve`, each other reading resolves to the rules `serve` returns for a request to it.

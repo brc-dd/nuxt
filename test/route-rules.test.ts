@@ -259,6 +259,13 @@ function describeServer (name: string, origin: () => string, differences: string
       expect(weakerRules(previous, response), JSON.stringify({ status: response.status, rendering: readRendering(response), headers: response.headers })).toEqual([])
     })
   }
+
+  it(`${name}: sends the headers of the most specific rule any reading of a path as written matches`, async () => {
+    for (const [path, rule, other] of [['/o/a/b', 'o', 'o-a'], ['/o/a%2Fb', 'o-id', 'o-a'], ['/o/b%2Fc', 'o-b-c'], ['/o/b/x%2F..%2Fc', 'o-b-id']] as const) {
+      const { headers } = await requestRaw(origin(), path)
+      expect([headers['x-rule'], headers['x-other']], path).toEqual([rule, other])
+    }
+  })
 }
 
 /** Paths each rule storing responses on the server matches with every reading. */

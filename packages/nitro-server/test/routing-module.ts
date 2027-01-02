@@ -20,6 +20,7 @@ export interface RoutingModule {
   findRouteRules: Parameters<typeof createMatcherFromFind>[0]
   setPayloadPageResolver: (resolver: (method: string, path: string) => string | undefined) => void
   getServedRouteRules: (method: string, path: string) => Record<string, any>
+  getWrittenHeaders: (method: string, path: string) => Record<string, string>
   getServedReadingRouteRules: (method: string, path: string, serve?: (method: string, reading: string) => Record<string, any>) => Record<string, any>[]
 }
 
