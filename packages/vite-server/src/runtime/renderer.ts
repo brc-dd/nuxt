@@ -2,7 +2,7 @@ import { joinURL, withQuery } from 'ufo'
 import { SSR_ERROR_PARAM, appendVary, describeError, encodeSSRError, isExpectedError, isJsonRequest } from 'nuxt/internal/renderer/error'
 import type { DescribedError } from 'nuxt/internal/renderer/error'
 import { encodeDocument } from 'nuxt/internal/renderer/encode'
-import { SESSIONS, finishSessionResponse, hasNoStore, keepDocumentDirectives, keepResponseHeaders, mergeHeaders, usesSession } from 'nuxt/internal/renderer/headers'
+import { SESSIONS, finishSessionResponse, hasNoStore, keepDocumentDirectives, mergeHeaders, mutableResponse, removeCookies } from 'nuxt/internal/renderer/headers'
 import { claimServerHooks } from 'nuxt/internal/server-default'
 import { createError } from 'nuxt/server'
 import type { NuxtRendererOptions } from 'nuxt/internal/renderer/runtime'
@@ -135,28 +135,38 @@ export function createFetchHandler (renderer: NuxtRenderer, matchRouteRules: Mat
       }
       request.signal.throwIfAborted()
       event.url = url
-      const response = await renderer.fetch(event)
-      applyHeaders(response, rules.headers)
+      let response = applyHeaders(await renderer.fetch(event), rules.headers)
       if (import.meta.prerender) {
-        applyPrerenderHints(event, response)
+        response = applyPrerenderHints(event, response)
       }
       return finishSessionResponse(event, response)
     } catch (error) {
       request.signal.throwIfAborted()
-      const response = await renderError(renderer, request, error, event, rules, context)
-      applyHeaders(response, rules.headers)
+      let response = applyHeaders(await renderError(renderer, request, error, event, rules, context), rules.headers)
       if (import.meta.prerender) {
-        applyPrerenderHints(event, response)
+        response = applyPrerenderHints(event, response)
       }
       return finishSessionResponse(event, response)
     }
   }
 }
 
-function applyHeaders (response: Response, headers: Record<string, string> | undefined): void {
+function applyHeaders (response: Response, headers: Record<string, string> | undefined): Response {
+  if (!headers || !Object.keys(headers).length) { return response }
+  response = mutableResponse(response)
   for (const name in headers) {
-    response.headers.set(name, headers[name]!)
+    const lower = name.toLowerCase()
+    if (lower === 'vary') {
+      appendVary(response.headers, headers[name]!)
+    } else if (lower === 'set-cookie') {
+      response.headers.append(name, headers[name]!)
+    } else if (lower === 'cache-control' && hasNoStore(response.headers.get('cache-control'))) {
+      continue
+    } else {
+      response.headers.set(name, headers[name]!)
+    }
   }
+  return response
 }
 
 /**
@@ -171,8 +181,7 @@ function redirectResponse (event: ReturnType<typeof createRequestEvent>, redirec
     status: redirect.status ?? 307,
     headers: { 'location': target, 'content-type': 'text/html' },
   })
-  applyHeaders(response, headers)
-  return response
+  return applyHeaders(response, headers)
 }
 
 const LEADING_SEPARATORS_RE = /^(?:[/\\]|%(?:25)*(?:2f|5c))+/i
@@ -222,11 +231,13 @@ function appendSearch (target: string, search: string): string {
   return path + separator + search.slice(1) + hash
 }
 
-function applyPrerenderHints (event: ReturnType<typeof createRequestEvent>, response: Response): void {
+function applyPrerenderHints (event: ReturnType<typeof createRequestEvent>, response: Response): Response {
   const paths = (event.context as { nuxt?: { prerenderRoutes?: string[] } }).nuxt?.prerenderRoutes
-  if (!paths?.length) { return }
+  if (!paths?.length) { return response }
 
+  response = mutableResponse(response)
   response.headers.append(PRERENDER_HINTS_HEADER, paths.map(path => encodeURIComponent(path)).join(', '))
+  return response
 }
 
 async function renderError (renderer: NuxtRenderer, request: Request, error: unknown, event: ReturnType<typeof createRequestEvent>, rules: ReturnType<MatchRouteRules>, context?: Record<string, unknown>): Promise<Response> {
@@ -265,10 +276,9 @@ async function renderError (renderer: NuxtRenderer, request: Request, error: unk
       }),
     }), { headers: request.headers }), context)
     // the error page sees what the failed request has done to a session, such as clearing it
-    const existingSessions = (event as { [SESSIONS]?: { used?: boolean } })[SESSIONS]
-    if (existingSessions) {
-      ;(errorEvent as { [SESSIONS]?: unknown })[SESSIONS] = { ...existingSessions, request: errorEvent.req }
-    }
+    const outerSessions = ((event as { [SESSIONS]?: { entries: Map<string, unknown>, used?: boolean } })[SESSIONS] ??= { request: event.req, entries: new Map() } as never)
+    const errorSessions = { ...outerSessions, request: errorEvent.req }
+    ;(errorEvent as { [SESSIONS]?: unknown })[SESSIONS] = errorSessions
     // while prerendering the two renders share one state, so routes the error page asks
     // for are reported alongside those the failed render collected before it threw
     const state = (import.meta.prerender ? (event.context as { nuxt?: Record<string, unknown> }).nuxt : undefined) || {}
@@ -293,15 +303,14 @@ async function renderError (renderer: NuxtRenderer, request: Request, error: unk
     }
 
     const rendered = await renderer.fetch(errorEvent).catch(() => null)
-    if (usesSession(errorEvent)) {
-      ;((event as { [SESSIONS]?: { used?: boolean } })[SESSIONS] ??= { request: event.req, entries: new Map() } as never).used = true
-    }
+    if (errorSessions.used) { outerSessions.used = true }
     if (rendered) {
       const responseHeaders = errorResponseHeaders(event, described, 'text/html;charset=utf-8', rendered.headers)
       if (report && !import.meta.test) {
         const html = await rendered.text()
         // the overlay is a development aid; never let it replace the real error
         const body = await report.overlay(html).catch(() => html)
+        responseHeaders.delete('content-length')
         return new Response(body, { status, statusText, headers: responseHeaders })
       }
       return new Response(rendered.body, { status, statusText, headers: responseHeaders })
@@ -320,24 +329,20 @@ async function renderError (renderer: NuxtRenderer, request: Request, error: unk
 
 function errorResponseHeaders (event: ReturnType<typeof createRequestEvent>, described: DescribedError, contentType: string, page?: Headers): Headers {
   const headers = new Headers(event.res.headers)
+  const hadNoStore = hasNoStore(headers.get('cache-control')) || hasNoStore(page?.get('cache-control'))
   if (page) {
-    const hadNoStore = hasNoStore(headers.get('cache-control'))
-    const previousVary = headers.get('vary')
-    keepResponseHeaders({ res: { headers }, [SESSIONS]: (event as { [SESSIONS]?: unknown })[SESSIONS] }, { headers: page })
+    removeCookies(headers, page)
     mergeHeaders(headers, page)
-    if (hadNoStore && !hasNoStore(headers.get('cache-control'))) {
-      headers.set('cache-control', 'no-store')
-    }
-    if (previousVary) { appendVary(headers, previousVary) }
     for (const name of ['content-security-policy', 'content-security-policy-report-only']) {
       const policy = page.get(name)
       if (policy) { headers.set(name, keepDocumentDirectives(policy, event.res.headers.get(name))) }
     }
   }
-  const previousVary = headers.get('vary')
-  keepResponseHeaders({ res: { headers }, [SESSIONS]: (event as { [SESSIONS]?: unknown })[SESSIONS] }, { headers: described.headers })
+  removeCookies(headers, described.headers)
   mergeHeaders(headers, described.headers)
-  if (previousVary) { appendVary(headers, previousVary) }
+  if (hadNoStore && !hasNoStore(headers.get('cache-control'))) {
+    headers.set('cache-control', 'no-store')
+  }
   headers.set('content-type', contentType)
   appendVary(headers, 'accept, sec-fetch-mode')
   return headers

@@ -56,6 +56,22 @@ export function createEvent (request: ServerRequest, incoming?: H3Event): H3Even
   return event
 }
 
+/** Marks an outer event whose response was produced by an internal `base-url` `serverFetch`. */
+export const BASE_URL_FORWARDED = Symbol.for('nuxt:base-url-forwarded')
+
+/** Drop from `event.res.{headers,errHeaders}` every cookie, `vary` token, and header that `response` already covers. */
+export function stripForwardedHeaders (event: H3Event, response: Response): void {
+  for (const headers of [event.res.headers, event.res.errHeaders]) {
+    removeCookies(headers, response.headers)
+    removeVary(headers, response.headers)
+    for (const name of [...headers.keys()]) {
+      if (name !== 'set-cookie' && name !== 'vary' && response.headers.has(name)) {
+        headers.delete(name)
+      }
+    }
+  }
+}
+
 /** Remove `vary` tokens from `headers` that `sent` already covers. */
 export function removeVary (headers: Headers, sent: Headers): void {
   const existing = headers.get('vary')

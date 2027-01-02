@@ -10,6 +10,7 @@ import { decorateLegacyEvent } from '../../nitro-compat/src/runtime/decorate.ts'
 vi.mock('nitro/runtime-config', () => ({ useRuntimeConfig: () => ({ app: { baseURL: '/foo/' } }) }))
 vi.mock('#internal/nuxt/host', () => vi.importActual('../src/runtime/host/nuxt4.ts'))
 vi.mock('nitro', () => ({
+  definePlugin: (fn: unknown) => fn,
   serverFetch: (resource: string, init: RequestInit, context: Record<string, unknown>) => {
     const request = toRequest(resource, init) as Request & { context?: Record<string, unknown> }
     request.context = { ...request.context, ...context }
@@ -91,6 +92,36 @@ it('sends what middleware set for the request without the base URL', async () =>
       ['vary', 'accept-language'],
       ['x-outer-only', '1'],
     ])
+  }
+})
+
+it('does not let outer `headers` route rules clobber inner `private, no-store` or error `no-cache` under runtime base URL', async () => {
+  const { H3 } = await import('nitro/h3')
+  const { routeRules } = await import('h3/rules')
+  const { default: plugin } = await import('../src/runtime/plugins/error-cache-control.ts')
+  const hooks: Record<string, ((...args: any[]) => unknown)[]> = {}
+  const app = new H3({
+    onRequest: (event) => { for (const fn of hooks.request || []) { fn(event) } },
+    onResponse: (response, event) => { for (const fn of hooks.response || []) { fn(response, event) } },
+  })
+  app.use(routeRules({ '/**': { headers: { 'cache-control': 'public, max-age=60' } } }))
+  app.use(baseURLMiddleware as never)
+  plugin({ h3: app, hooks: { hook: (name: string, fn: (...args: any[]) => unknown) => { (hooks[name] ||= []).push(fn) } } } as never)
+  ;(app as unknown as { '~dispatch'?: unknown, '~composed'?: unknown })['~dispatch'] = undefined
+  ;(app as unknown as { '~composed'?: unknown })['~composed'] = undefined
+
+  try {
+    renderResponse = new Response('secret', { headers: { 'cache-control': 'private, no-store', 'vary': 'cookie' } })
+    const secret = await app.fetch(request('http://example.com/foo/api/me'))
+    expect(secret.headers.get('cache-control')).toBe('private, no-store')
+    expect(secret.headers.get('vary')).toBe('cookie')
+
+    renderResponse = new Response('missing', { status: 404, headers: { 'cache-control': 'no-cache' } })
+    const missing = await app.fetch(request('http://example.com/foo/missing'))
+    expect(missing.status).toBe(404)
+    expect(missing.headers.get('cache-control')).toBe('no-cache')
+  } finally {
+    renderResponse = undefined
   }
 })
 

@@ -1,5 +1,4 @@
 import type { NuxtRequestEvent } from '@nuxt/schema'
-import { appendVary } from 'nuxt/internal/renderer/error'
 import { copyHeaders, keepResponseHeaders, mergeHeaders } from 'nuxt/internal/renderer/headers'
 
 import { setEventRouteRules } from './event.ts'
@@ -84,11 +83,10 @@ function toResponse (result: unknown, event: NuxtRequestEvent): Response {
     throw result
   }
   if (result instanceof Response) {
-    if (event.res.headers.keys().next().done) {
+    if (event.res.headers.keys().next().done || result.status < 200 || result.status > 599) {
       return result
     }
     keepResponseHeaders(event, result)
-    appendVary(event.res.headers, result.headers.get('vary') || '')
     return new Response(result.body, {
       status: result.status,
       statusText: result.statusText,

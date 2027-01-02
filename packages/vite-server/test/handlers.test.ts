@@ -88,7 +88,7 @@ describe('server handlers on the vite server', () => {
 
     const response = await fetch('/api/vary?session')
     expect(response.status).toBe(200)
-    expect(response.headers.get('vary')).toBe('cookie, origin')
+    expect(response.headers.get('vary')).toBe('origin, cookie')
     expect(response.headers.get('cache-control')).toBe('private, no-cache')
     expect((await fetch('/api/vary')).headers.get('cache-control')).toBe('private')
   })

@@ -3,8 +3,8 @@ import { useRuntimeConfig } from 'nitro/runtime-config'
 
 import { urlHash } from 'nuxt/internal/renderer/url'
 import { baseURLDispatchState } from '#internal/nuxt/host'
-import { removeCookies } from 'nuxt/internal/renderer/headers'
-import { removeVary } from '../utils/base'
+import { SESSIONS } from 'nuxt/internal/renderer/headers'
+import { BASE_URL_FORWARDED, stripForwardedHeaders } from '../utils/base'
 
 import '../context'
 import { serverFetch } from 'nitro'
@@ -27,18 +27,16 @@ const handler: ReturnType<typeof defineEventHandler> = defineEventHandler((event
 
   if (event.url.pathname === baseURL || event.url.pathname.startsWith(baseURL + '/')) {
     const newURL = (event.url.pathname.slice(baseURL.length) || '/') + event.url.search + urlHash(event.url)
+    const state = baseURLDispatchState(event)
+    const outerSessions = ((event as { [SESSIONS]?: { entries: Map<string, unknown>, used?: boolean } })[SESSIONS] ??= { request: event.req, entries: new Map() } as never)
+    const innerSessions = { ...outerSessions }
+    Object.defineProperty(state, SESSIONS, { value: innerSessions })
 
-    return serverFetch(newURL, event.req, { nuxt: baseURLDispatchState(event) }).then((response) => {
+    return serverFetch(newURL, event.req, { nuxt: state }).then((response) => {
+      if (innerSessions.used) { outerSessions.used = true }
+      ;(event as { [BASE_URL_FORWARDED]?: boolean })[BASE_URL_FORWARDED] = true
       // the app's middleware runs for both requests, and h3 would send what it has set for this one last
-      for (const headers of [event.res.headers, event.res.errHeaders]) {
-        removeCookies(headers, response.headers)
-        removeVary(headers, response.headers)
-        for (const name of [...headers.keys()]) {
-          if (name !== 'set-cookie' && name !== 'vary' && response.headers.has(name)) {
-            headers.delete(name)
-          }
-        }
-      }
+      stripForwardedHeaders(event, response)
       return response
     })
   }

@@ -250,7 +250,9 @@ describe('session helpers given an h3 v1 event', () => {
     const second = new H3Event(new Request('http://127.0.0.1/', { headers: { cookie } }))
     await expect(delegate.getSession(second, config)).resolves.toMatchObject({ data: { visits: 1 } })
   })
+})
 
+describe('session helpers with Nitro v3', () => {
   it('stores the query and cookies h3 parses', async () => {
     const delegate = await import('../src/runtime/server')
     const config = { password: 'x'.repeat(32) }
@@ -473,6 +475,21 @@ describe('session helpers given an h3 v1 event', () => {
     expect(response.status).toBe(403)
     expect(response.headers.getSetCookie()).toEqual([expect.stringMatching(/^nuxt-session=;.*Max-Age=0/)])
   })
+
+  it('keeps `no-store` on a 401 `Response` returned under a `headers` route rule', async () => {
+    const config = { password: 'x'.repeat(32) }
+    const app = await withHooks((app, { defineHandler, getSession }) => {
+      app.use(routeRules({ '/api/**': { headers: { 'cache-control': 'public, max-age=3600' } } }))
+      app.get('/api/me', defineHandler(async (event) => {
+        await getSession(event, config)
+        return new Response('denied', { status: 401, headers: { 'cache-control': 'no-store' } })
+      }) as never)
+    })
+
+    const response = await app.request('/api/me')
+    expect(response.status).toBe(401)
+    expect(response.headers.get('cache-control')).toBe('private, no-store')
+  })
 })
 
 describe('session helpers in a cached route', () => {
@@ -584,6 +601,17 @@ describe('session helpers in a cached route', () => {
       expect(second.headers.getSetCookie()).toEqual([])
       expect(second.headers.get('cache-control')).toBe(first.headers.get('cache-control'))
       expect(calls).toBe(1)
+
+      if ('allowCookies' in rule) {
+        // cookie-keyed responses are cached on the server but sent private with Vary: cookie on both MISS and HIT
+        expect(first.headers.get('cache-control')).toBe('private, max-age=60')
+        expect(first.headers.get('vary')).toBe('cookie')
+        expect(second.headers.get('cache-control')).toBe('private, max-age=60')
+        expect(second.headers.get('vary')).toBe('cookie')
+        const guest = await app.fetch(new Request('http://localhost/cached'))
+        expect(guest.headers.get('cache-control')).toBe('private, max-age=60')
+        expect(guest.headers.get('vary')).toBe('cookie')
+      }
     }
   })
 })

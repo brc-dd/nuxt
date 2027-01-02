@@ -8,7 +8,7 @@ import type { SerializedErrorCause } from '#app/types'
 import { serverFetch } from 'nitro'
 
 import { appendVary, isJsonRequest } from 'nuxt/internal/renderer/error'
-import { SESSIONS, hasNoStore, keepDocumentDirectives, removeCookies, usesSession } from 'nuxt/internal/renderer/headers'
+import { SESSIONS, hasNoStore, keepDocumentDirectives, mergeHeaders, removeCookies, stripSessionPrivate } from 'nuxt/internal/renderer/headers'
 import { NUXT_ERROR_SIGNATURE, errorPageQuery, toJSONErrorBody } from '#internal/nuxt/host'
 import type { SSRErrorInput } from '../host/nuxt4'
 import { NUXT_INLINE_ERROR_RENDERING } from 'nuxt/internal/renderer-config'
@@ -20,8 +20,7 @@ import { legacyCompat, legacyResponseHeaders, toLegacyError } from '#nuxt-compat
 
 export default <NitroErrorHandler> async function errorhandler (error, event, options) {
   const response = await renderError(error, event, options)
-  const current = response.headers.get('cache-control')
-  const own = usesSession(event) ? current?.replace(/^private(?:, |$)/, '') || undefined : current ?? undefined
+  const own = stripSessionPrivate(event, response.headers.get('cache-control'))
   // a cacheable `cache-control`, such as that of a route rule or a public asset directory, is for what it serves
   response.headers.set('cache-control', new Headers(error.unhandled ? undefined : error.headers).get('cache-control') || errorCacheControl(own ?? ruleCacheControl(event as H3Event)))
   return response
@@ -67,21 +66,18 @@ async function renderError (...[_error, event, { defaultHandler }]: Parameters<N
   // return Nitro response + our headers for redirects and JSON responses
   const status = error.status || 500
   const headers = new Headers()
-  const setCookies = new Set<string>()
   if ('res' in event) {
-    mergeHeaders(headers, (event as H3Event).res.headers, setCookies)
+    mergeHeaders(headers, (event as H3Event).res.headers)
   }
   const responseHeaders = (event as H3Event).context.nuxt?.['~response-headers']
   if (responseHeaders) {
-    mergeHeaders(headers, responseHeaders, setCookies)
+    mergeHeaders(headers, responseHeaders)
   }
   const errorHeaders = new Headers(error.unhandled ? undefined : error.headers)
   // the `content-type` is that of the body, which is not the error's
   const errorHeaderKeys = [...errorHeaders.keys()].filter(name => name !== 'vary' && name !== 'set-cookie' && name !== 'content-type')
   removeCookies(headers, errorHeaders)
-  setCookies.clear()
-  for (const cookie of headers.getSetCookie()) { setCookies.add(cookie) }
-  mergeHeaders(headers, errorHeaders, setCookies)
+  mergeHeaders(headers, errorHeaders, IGNORED_ERROR_OWN_HEADERS)
   if (!NUXT_INLINE_ERROR_RENDERING) {
     appendVary(headers, 'accept, sec-fetch-mode')
   }
@@ -93,7 +89,7 @@ async function renderError (...[_error, event, { defaultHandler }]: Parameters<N
   if (NUXT_INLINE_ERROR_RENDERING || isJsonRequest(arrival, new FastURL(event.req.url).pathname) || (status === 404 && defaultRes.status === 302)) {
     const defaultHeaders = new Headers(defaultRes.headers)
     removeCookies(defaultHeaders, errorHeaders)
-    mergeHeaders(headers, defaultHeaders, setCookies, new Set(errorHeaderKeys))
+    mergeHeaders(headers, defaultHeaders, new Set(errorHeaderKeys))
     if (legacyResponseHeaders) {
       for (const [name, value] of LEGACY_ERROR_HEADERS) {
         headers.set(name, value)
@@ -125,9 +121,9 @@ async function renderError (...[_error, event, { defaultHandler }]: Parameters<N
   // and content-security-policy (would disable JS execution in the error page)
   const defaultHeaders = new Headers(defaultRes.headers)
   removeCookies(defaultHeaders, errorHeaders)
-  mergeHeaders(headers, defaultHeaders, setCookies, new Set([...IGNORED_ERROR_HEADERS, ...errorHeaderKeys]))
+  mergeHeaders(headers, defaultHeaders, new Set([...IGNORED_ERROR_HEADERS, ...errorHeaderKeys]))
   if (legacyResponseHeaders) {
-    mergeHeaders(headers, LEGACY_ERROR_HEADERS, setCookies, IGNORED_ERROR_HEADERS)
+    mergeHeaders(headers, new Headers(LEGACY_ERROR_HEADERS), IGNORED_ERROR_HEADERS)
   }
 
   // Skip SSR error rendering if we're already inside one, to avoid recursion.
@@ -139,7 +135,7 @@ async function renderError (...[_error, event, { defaultHandler }]: Parameters<N
 
   // HTML response (via SSR)
   const outerSessions = ((event as { [SESSIONS]?: { entries: Map<string, unknown>, used?: boolean } })[SESSIONS] ??= { request: arrival, entries: new Map() } as never)
-  const errorSessions = { entries: outerSessions.entries, used: outerSessions.used }
+  const errorSessions = { ...outerSessions }
   const errorContext = {
     '~internal': true,
     '~rendering-error': true,
@@ -199,14 +195,11 @@ async function renderError (...[_error, event, { defaultHandler }]: Parameters<N
     }
   }
 
-  const previousCsp = new Map(
-    ['content-security-policy', 'content-security-policy-report-only'].map(name => [name, headers.get(name)] as const),
-  )
+  const previousCsp = ['content-security-policy', 'content-security-policy-report-only'].map(name => [name, headers.get(name)] as const)
   const hadNoStore = hasNoStore(headers.get('cache-control'))
   // drop earlier staged cookies for the same scope so the error page's writes win
   removeCookies(headers, res.headers)
-  const mergedCookies = new Set(headers.getSetCookie())
-  mergeHeaders(headers, res.headers, mergedCookies, IGNORED_PAGE_HEADERS)
+  mergeHeaders(headers, res.headers, IGNORED_PAGE_HEADERS)
   if (hadNoStore && !hasNoStore(headers.get('cache-control'))) {
     headers.set('cache-control', 'no-store')
   }
@@ -264,20 +257,4 @@ const LEGACY_ERROR_HEADERS: [string, string][] = [
 
 // Headers that should not be forwarded from the default handler or SSR render to the error page
 const IGNORED_ERROR_HEADERS = new Set(['content-type', 'content-security-policy', ERROR_PAGE_HEADER])
-
-function mergeHeaders (target: Headers, overrides: Headers | [string, string][] | HeadersIterator<[string, string]>, setCookies: Set<string>, ignore?: Set<string>): Headers {
-  for (const [name, value] of overrides) {
-    if (ignore?.has(name)) { continue }
-    if (name === 'vary') {
-      appendVary(target, value)
-    } else if (name === 'set-cookie') {
-      if (!setCookies.has(value)) {
-        setCookies.add(value)
-        target.append(name, value)
-      }
-    } else {
-      target.set(name, value)
-    }
-  }
-  return target
-}
+const IGNORED_ERROR_OWN_HEADERS = new Set(['content-type'])

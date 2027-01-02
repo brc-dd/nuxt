@@ -240,5 +240,22 @@ describe('error response for a JSON client', () => {
     }, () => ({}))(new Request('http://localhost/account'))
     expect(errorOnly.headers.get('cache-control')).toBe('private, max-age=60')
     expect(errorOnly.headers.get('vary')).toContain('cookie')
+
+    // immutable responses and `no-store` work cleanly with `rules.headers`
+    const redirect = await createFetchHandler({
+      fetch: () => Promise.resolve(Response.redirect('http://localhost/login', 302)),
+    }, () => ({ headers: { 'x-rule': '1', 'vary': 'accept-language' } }))(new Request('http://localhost/account'))
+    expect(redirect.status).toBe(302)
+    expect(redirect.headers.get('x-rule')).toBe('1')
+    expect(redirect.headers.get('vary')).toBe('accept-language')
+
+    const noStore = await createFetchHandler({
+      fetch: async (event) => {
+        await getSession(event, config)
+        return new Response('secret', { headers: { 'cache-control': 'no-store', 'vary': 'origin' } })
+      },
+    }, () => ({ headers: { 'cache-control': 'public, max-age=120', 'vary': 'accept-language' } }))(new Request('http://localhost/secret', { headers: { cookie } }))
+    expect(noStore.headers.get('cache-control')).toBe('private, no-store')
+    expect(noStore.headers.get('vary')).toBe('origin, accept-language, cookie')
   })
 })
